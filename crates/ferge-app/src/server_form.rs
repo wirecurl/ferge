@@ -119,6 +119,20 @@ impl Protocol {
     }
 }
 
+/// The icon of a server by its protocol, or of this computer; a globe
+/// where it is not known.
+pub(crate) fn icon(destination: Option<&Destination>) -> gpui_component_assets::IconName {
+    use gpui_component_assets::IconName;
+    match destination {
+        None => IconName::Globe,
+        Some(Destination::Local { .. }) => IconName::HardDrive,
+        Some(Destination::Sftp(_)) => IconName::SquareTerminal,
+        Some(Destination::Ftp(_)) => IconName::Server,
+        Some(Destination::S3(_)) => IconName::Database,
+        Some(Destination::WebDav(_)) => IconName::Cloud,
+    }
+}
+
 /// The parts of a server address, whatever the protocol.
 struct Parts {
     host: String,

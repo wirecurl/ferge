@@ -644,7 +644,7 @@ impl Session {
                         ElementId::NamedInteger("recent".into(), index as u64),
                         highlight == Some(&row),
                         row,
-                        IconName::Globe,
+                        server_form::icon(Some(&recent.destination)),
                         name.into(),
                         format!("{address} · {}", ago(recent.connected_at)).into(),
                         0,
@@ -699,13 +699,7 @@ impl Session {
             })
             .collect();
         for (id, name, destination) in bookmarks {
-            let icon = match destination {
-                Destination::Local { .. } => IconName::HardDrive,
-                Destination::Sftp(_)
-                | Destination::Ftp(_)
-                | Destination::S3(_)
-                | Destination::WebDav(_) => IconName::Globe,
-            };
+            let icon = server_form::icon(Some(&destination));
             rows.push(Self::render_row(
                 ElementId::Name(format!("favorite-{id:?}").into()),
                 highlight == Some(&Row::Favorite(id)),
@@ -802,7 +796,7 @@ impl Session {
         id: ElementId,
         selected: bool,
         row: Row,
-        icon: IconName,
+        icon: impl Into<Icon>,
         name: SharedString,
         detail: SharedString,
         depth: usize,
@@ -843,7 +837,7 @@ impl Session {
                     .justify_center()
                     .rounded(style::RADIUS)
                     .bg(badge)
-                    .child(Icon::new(icon).size(em(1.)).text_color(muted)),
+                    .child(icon.into().size(em(1.)).text_color(muted)),
             )
             .child(
                 v_flex()

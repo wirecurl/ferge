@@ -39,6 +39,10 @@ gpui_component_assets::icon_assets!(
         PanelsTopLeft,
         Clock,
         ShieldUser,
+        // Protocols.
+        Server,
+        Database,
+        Cloud,
     ]
 );
 
@@ -79,6 +83,22 @@ mod tests {
         for file_type in crate::file_type::FileType::ALL {
             assert_embedded(file_type.icon());
         }
+    }
+
+    #[test]
+    fn protocol_icons_are_embedded() {
+        for address in [
+            "local",
+            "sftp://host",
+            "ftp://host",
+            "ftps://host",
+            "s3://host",
+            "davs://host",
+        ] {
+            let destination = ferge_core::Destination::parse(address).unwrap();
+            assert_embedded(crate::server_form::icon(Some(&destination)));
+        }
+        assert_embedded(crate::server_form::icon(None));
     }
 
     #[test]

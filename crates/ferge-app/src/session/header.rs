@@ -188,7 +188,7 @@ impl Session {
         } else if as_root {
             ShieldIcon::ShieldUser.into()
         } else {
-            IconName::Globe.into()
+            crate::server_form::icon(browser.remote().destination().as_ref()).into()
         };
         let ancestors = browser.path().ancestors_from_root();
         let last = ancestors.len().saturating_sub(1);

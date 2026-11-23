@@ -147,15 +147,13 @@ impl Workspace {
             .enumerate()
             .map(|(index, tab)| {
                 let session = tab.active().read(cx);
-                let is_local = session
+                let destination = session
                     .browser()
-                    .is_some_and(|browser| browser.read(cx).remote().is_local());
-                let icon = if session.is_connecting() {
-                    IconName::LoaderCircle
-                } else if is_local {
-                    IconName::HardDrive
+                    .and_then(|browser| browser.read(cx).remote().destination());
+                let icon: Icon = if session.is_connecting() {
+                    IconName::LoaderCircle.into()
                 } else {
-                    IconName::Globe
+                    crate::server_form::icon(destination.as_ref()).into()
                 };
                 let title = session.title(cx);
                 let active = index == self.active;
@@ -200,7 +198,7 @@ impl Workspace {
                             }),
                         )
                     })
-                    .child(Icon::new(icon).size(em(1.)).flex_shrink_0())
+                    .child(icon.size(em(1.)).flex_shrink_0())
                     .child(div().max_w(em(12.)).truncate().child(title))
                     .children(close)
             })

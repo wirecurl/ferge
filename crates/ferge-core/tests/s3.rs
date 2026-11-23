@@ -1134,3 +1134,79 @@ async fn a_file_replaced_while_it_is_renamed_is_never_mixed_or_lost() {
     }
     cleanup(&remote, &folder).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn renames_a_folder_by_moving_its_files() {
+    let (remote, _dir) = session().await;
+    assert!(!remote.capabilities().rename_folders);
+    let dir = scratch(&remote, "move").await;
+    let old = dir.join(&name("old"));
+    let time = UNIX_EPOCH + Duration::from_mins(25_000_000);
+    for file in ["a.txt", "sub/b.txt", "sub/deeper/c.txt"] {
+        let path = file
+            .split('/')
+            .fold(old.clone(), |path, part| path.join(&name(part)));
+        let mut writer = remote.open_writer(&path, 0).await.unwrap();
+        writer.keep_modified(time);
+        writer
+            .write(Bytes::copy_from_slice(file.as_bytes()))
+            .await
+            .unwrap();
+        writer.finish().await.unwrap();
+    }
+    remote.mkdir(&old.join(&name("empty"))).await.unwrap();
+    assert!(matches!(
+        remote.rename(&old, &dir.join(&name("new"))).await,
+        Err(Error::Unsupported(_))
+    ));
+
+    let (queue, _events) = TransferQueue::new(4);
+    let s3: Arc<dyn Remote> = Arc::new(remote.clone());
+    let id = queue
+        .enqueue_move(
+            s3,
+            old.clone(),
+            name("new"),
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        )
+        .unwrap();
+    let done = loop {
+        let snapshot = queue.snapshot().into_iter().find(|s| s.id == id).unwrap();
+        if snapshot.state.is_settled() {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(done.state, TransferState::Completed, "{:?}", done.errors);
+    assert_eq!(done.files_done, 3);
+    let new = dir.join(&name("new"));
+    assert_eq!(
+        names(&remote, &new).await,
+        [
+            ("a.txt".to_owned(), EntryKind::File),
+            ("empty".to_owned(), EntryKind::Directory),
+            ("sub".to_owned(), EntryKind::Directory),
+        ]
+    );
+    let deeper = new
+        .join(&name("sub"))
+        .join(&name("deeper"))
+        .join(&name("c.txt"));
+    assert_eq!(read_all(&remote, &deeper, 0).await, b"sub/deeper/c.txt");
+    assert_eq!(
+        remote.stat(&deeper).await.unwrap().modified,
+        Some(time),
+        "kept"
+    );
+    assert!(matches!(
+        remote.stat(&old).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(
+        names(&remote, &dir).await,
+        [("new".to_owned(), EntryKind::Directory)],
+        "nothing left of the old folder"
+    );
+    cleanup(&remote, &dir).await;
+}

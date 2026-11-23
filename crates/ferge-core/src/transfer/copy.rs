@@ -272,6 +272,9 @@ async fn copy_file(
             None => return Ok(Outcome::Skipped),
         },
     };
+    if let super::Mode::Move { .. } = transfer.mode {
+        return move_file(transfer, file, &destination, replace).await;
+    }
     let capabilities = target.capabilities();
     let method = if capabilities.atomic_writes {
         // The file appears only once it is complete: no partial file. The
@@ -334,6 +337,28 @@ async fn copy_file(
         tracing::debug!(path = %destination, %error, "could not keep the modification time");
     }
     Ok(Outcome::Copied(method))
+}
+
+/// Moves `file` to `destination` on the server itself, by renaming: no
+/// data goes through this computer.
+async fn move_file(
+    transfer: &Transfer,
+    file: &PlannedFile,
+    destination: &RemotePath,
+    replace: bool,
+) -> Result<Outcome> {
+    let target = transfer.target();
+    if replace {
+        target.rename_replace(&file.source, destination).await?;
+    } else {
+        target.rename(&file.source, destination).await?;
+    }
+    let mut state = lock(&file.state);
+    transfer
+        .progress
+        .add_bytes(i128::from(state.size) - i128::from(state.counted));
+    state.counted = state.size;
+    Ok(Outcome::Copied("move"))
 }
 
 /// Records the length `file` ended up with: it may have grown or shrunk

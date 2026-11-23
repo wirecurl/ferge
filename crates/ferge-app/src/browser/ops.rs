@@ -95,16 +95,31 @@ impl FileBrowser {
         let to = renaming.dir.join(&new_name);
         let remote = Arc::clone(&self.remote);
         let in_use = InUse::new(&remote);
+        let (moved, moved_from) = (Arc::clone(&remote), from.clone());
         let renaming_task = runtime::spawn(cx, async move {
             let _in_use = in_use;
-            remote.rename(&from, &to).await
+            // A folder the server cannot rename (S3) moves file by file, as
+            // a transfer with progress.
+            if !remote.capabilities().rename_folders && remote.stat(&from).await?.is_dir() {
+                return match remote.stat(&to).await {
+                    Ok(_) => Err(ferge_core::Error::AlreadyExists { path: to }),
+                    Err(_) => Ok(false),
+                };
+            }
+            remote.rename(&from, &to).await.map(|()| true)
         });
         cx.spawn(async move |this, cx| {
             let result = renaming_task.await;
             let _ = this.update(cx, |browser, cx| match result {
-                Ok(Ok(())) => {
+                Ok(Ok(true)) => {
                     browser.selected_name = Some(new_name);
                     browser.reload(cx);
+                }
+                Ok(Ok(false)) => {
+                    browser.selected_name = Some(new_name.clone());
+                    if let Err(error) = Transfers::start_move(moved, moved_from, new_name, cx) {
+                        browser.report(&error, cx);
+                    }
                 }
                 Ok(Err(error)) => browser.report(&error, cx),
                 Err(error) => cx.emit(BrowserEvent::Failed(error.to_string())),

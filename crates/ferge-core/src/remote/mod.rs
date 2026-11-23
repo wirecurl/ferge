@@ -100,6 +100,10 @@ pub struct Capabilities {
     pub set_modified: bool,
     /// [`Remote::chmod`] works and listings report permission bits.
     pub permissions: bool,
+    /// [`Remote::rename`] takes folders. Where it does not (S3, which has
+    /// no folders of its own), a folder is renamed by moving its files
+    /// ([`crate::transfer::TransferQueue::enqueue_move`]).
+    pub rename_folders: bool,
 }
 
 impl Capabilities {
@@ -109,6 +113,7 @@ impl Capabilities {
         atomic_writes: false,
         set_modified: true,
         permissions: true,
+        rename_folders: true,
     };
 }
 

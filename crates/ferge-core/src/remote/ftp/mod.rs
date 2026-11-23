@@ -234,6 +234,7 @@ impl Remote for FtpRemote {
             atomic_writes: false,
             set_modified: true,
             permissions: features.unix,
+            rename_folders: true,
         }
     }
 

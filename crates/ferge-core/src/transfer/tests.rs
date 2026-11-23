@@ -166,6 +166,71 @@ async fn copies_a_tree_and_keeps_times() {
     assert_eq!(modified, old);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_a_folder_file_by_file_and_removes_what_it_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let big: Vec<u8> = (0..2_000_000_u32).map(|i| (i % 241) as u8).collect();
+    write(&dir.path().join("old/a.txt"), b"alpha");
+    write(&dir.path().join("old/sub/b.bin"), &big);
+    std::fs::create_dir_all(dir.path().join("old/sub/empty")).unwrap();
+    write(&dir.path().join("other.txt"), b"stays");
+
+    let (queue, _events) = TransferQueue::new(DEFAULT_PARALLEL_FILES);
+    let id = queue
+        .enqueue_move(
+            local(),
+            path(&dir.path().join("old")),
+            EntryName::new("new").unwrap(),
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        )
+        .unwrap();
+    let done = settled(&queue, id).await;
+    assert_eq!(done.state, TransferState::Completed, "{:?}", done.errors);
+    assert_eq!(done.title, "old → new");
+    assert_eq!((done.files_done, done.files_total), (2, 2));
+    assert_eq!(done.bytes_done, 5 + big.len() as u64);
+    assert_eq!(
+        files_below(dir.path()),
+        [
+            "new/",
+            "new/a.txt",
+            "new/sub/",
+            "new/sub/b.bin",
+            "new/sub/empty/",
+            "other.txt",
+        ]
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("new/sub/b.bin")).unwrap(),
+        big
+    );
+
+    // A name that is taken: the folder question decides, and a skipped
+    // folder leaves everything where it was.
+    write(&dir.path().join("taken/x"), b"x");
+    let id = queue
+        .enqueue_move(
+            local(),
+            path(&dir.path().join("new")),
+            EntryName::new("taken").unwrap(),
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        )
+        .unwrap();
+    let done = settled(&queue, id).await;
+    assert_eq!(done.files_total, 0, "{done:?}");
+    assert!(dir.path().join("new/sub/b.bin").exists());
+    assert!(
+        queue
+            .enqueue_move(
+                local(),
+                RemotePath::root(),
+                EntryName::new("x").unwrap(),
+                Arc::new(FixedPolicy(ConflictAction::Skip)),
+            )
+            .is_err()
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn never_writes_through_a_planted_partial_file() {
@@ -947,6 +1012,7 @@ impl Remote for ObjectStore {
             atomic_writes: !self.visible_while_written,
             set_modified: false,
             permissions: false,
+            rename_folders: true,
         }
     }
     async fn home_dir(&self) -> crate::Result<RemotePath> {

@@ -48,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 use self::route::{QueueOptions, Route, RoutePolicy};
 use self::trace::Trace;
 use crate::destination::Destination;
-use crate::path::RemotePath;
+use crate::path::{EntryName, RemotePath};
 use crate::remote::Remote;
 
 pub use self::names::numbered_name;
@@ -364,10 +364,45 @@ impl TransferQueue {
         request: TransferRequest,
         resolver: Arc<dyn ConflictResolver>,
     ) -> TransferId {
+        self.enqueue_with(request, resolver, Mode::Copy)
+    }
+
+    /// Starts moving `item` on `remote` to `name` in its folder, file by
+    /// file with progress, removing the folders it emptied: renaming a
+    /// folder where the server cannot (S3). Must be called within a tokio
+    /// runtime.
+    pub fn enqueue_move(
+        &self,
+        remote: Arc<dyn Remote>,
+        item: RemotePath,
+        name: EntryName,
+        resolver: Arc<dyn ConflictResolver>,
+    ) -> crate::Result<TransferId> {
+        let target_dir = item
+            .parent()
+            .ok_or_else(|| crate::Error::InvalidPath(item.as_str().into()))?;
+        let request = TransferRequest {
+            source: Arc::clone(&remote),
+            items: vec![item],
+            target: remote,
+            target_dir,
+        };
+        Ok(self.enqueue_with(request, resolver, Mode::Move { name }))
+    }
+
+    fn enqueue_with(
+        &self,
+        request: TransferRequest,
+        resolver: Arc<dyn ConflictResolver>,
+        mode: Mode,
+    ) -> TransferId {
         let id = TransferId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
-        let title = match request.items.as_slice() {
-            [single] => single.file_name().unwrap_or("/").to_owned(),
-            items => format!("{} items", items.len()),
+        let title = match (&mode, request.items.as_slice()) {
+            (Mode::Move { name }, [single]) => {
+                format!("{} → {name}", single.file_name().unwrap_or("/"))
+            }
+            (_, [single]) => single.file_name().unwrap_or("/").to_owned(),
+            (_, items) => format!("{} items", items.len()),
         };
         let trace = match &self.shared.options.trace_dir {
             Some(dir) => Trace::start(
@@ -390,6 +425,7 @@ impl TransferQueue {
         let transfer = Arc::new(Transfer {
             id,
             title,
+            mode,
             trace,
             direction: Direction::between(request.source.as_ref(), request.target.as_ref()),
             servers: (
@@ -460,6 +496,7 @@ impl TransferQueue {
         let transfer = Arc::new(Transfer {
             id,
             title: record.title.clone(),
+            mode: Mode::Copy,
             trace,
             direction: Direction::between(source.as_ref(), target.as_ref()),
             servers: (server_of(source.as_ref()), server_of(target.as_ref())),
@@ -625,6 +662,7 @@ impl TransferQueue {
         let transfer = Arc::new(Transfer {
             id,
             title: saved.title.clone(),
+            mode: Mode::Copy,
             trace,
             direction: Direction::between(source.as_ref(), target.as_ref()),
             servers: (saved.source.destination(), saved.target.destination()),
@@ -833,10 +871,22 @@ struct Remotes {
     target: Arc<dyn Remote>,
 }
 
+/// What a transfer does with its items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Copies them; the source stays as it is.
+    Copy,
+    /// Moves its one item on the same server to `name` in the same folder,
+    /// file by file, and removes the folders it emptied: a folder rename
+    /// where the server cannot rename folders (S3).
+    Move { name: EntryName },
+}
+
 #[derive(Debug)]
 struct Transfer {
     id: TransferId,
     title: String,
+    mode: Mode,
     trace: Trace,
     direction: Direction,
     remotes: Mutex<Remotes>,
@@ -1280,6 +1330,9 @@ impl Transfer {
             self.make_plan(shared).await?
         };
         self.set_state(TransferState::Running, shared);
+        if let Mode::Move { .. } = self.mode {
+            return self.move_items(shared, &plan).await;
+        }
         let route = self.preferred_route(shared);
         if matches!(route, Route::DirectPush | Route::DirectPull) {
             direct::ask(self, shared, &plan).await;
@@ -1334,10 +1387,62 @@ impl Transfer {
         Ok(())
     }
 
+    /// Moves the files of `plan` on the server (renaming each), then removes
+    /// the source folders it emptied.
+    async fn move_items(
+        self: &Arc<Self>,
+        shared: &Arc<Shared>,
+        plan: &Arc<plan::Plan>,
+    ) -> crate::Result<()> {
+        if self.route() != Some(Route::Server) {
+            self.set_route(Route::Server, None, shared);
+        }
+        let (problems, unusable) = plan.create_dirs(self.target().as_ref()).await;
+        for error in problems {
+            self.control().record_error(error);
+        }
+        for file in &plan.files {
+            if let Some(dir) = unusable
+                .iter()
+                .find(|dir| plan::is_within(&file.target, dir))
+            {
+                copy::fail_pending(self, file, format!("{dir} is not a folder"));
+            }
+        }
+        shared.emit(TransferEvent::Writing {
+            id: self.id,
+            target: Arc::clone(&self.target()),
+            target_dir: self.target_dir.clone(),
+        });
+        let started = std::time::Instant::now();
+        copy::copy_files(self, shared, plan).await;
+        self.trace_phase("move", started);
+        let stopped = self.control().stop.is_some();
+        let pending = plan
+            .files
+            .iter()
+            .any(|file| lock(&file.state).status != plan::FileStatus::Done);
+        if stopped || pending {
+            // Files that were skipped or failed keep their folders.
+            return Ok(());
+        }
+        let source = self.source();
+        for dir in plan.source_dirs.iter().rev() {
+            match source.delete_dir(dir).await {
+                // A folder S3 only implies is gone with its last file.
+                Ok(()) | Err(crate::Error::NotFound { .. }) => {}
+                Err(error) => self.control().record_error(describe(dir, &error)),
+            }
+        }
+        Ok(())
+    }
+
     /// Saves the transfer (once) so it can resume after a restart, if both
     /// sides can be connected to again.
     fn save(&self, shared: &Shared, plan: &plan::Plan, route: Route) {
-        if self.journal.is_open() {
+        // A move is not saved: what was moved stays moved, the rest where
+        // it was, and a new move takes it from there.
+        if self.journal.is_open() || self.mode != Mode::Copy {
             return;
         }
         let Some(dir) = &shared.options.direct.records else {

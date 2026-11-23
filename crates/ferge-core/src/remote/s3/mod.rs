@@ -1343,6 +1343,7 @@ impl Remote for S3Remote {
             atomic_writes: true,
             set_modified: false,
             permissions: false,
+            rename_folders: false,
         }
     }
 

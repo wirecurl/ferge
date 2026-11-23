@@ -17,6 +17,7 @@ use ferge_core::transfer::{
     DirectRequest, Direction, TransferEvent, TransferId, TransferQueue, TransferRequest,
     TransferSnapshot, TransferState,
 };
+use ferge_core::{EntryName, Remote, RemotePath};
 use futures::channel::mpsc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -292,6 +293,24 @@ impl Transfers {
         let _runtime = runtime::handle(cx).enter();
         transfers.queue.enqueue(
             request,
+            Arc::clone(&transfers.resolver) as Arc<dyn ConflictResolver>,
+        )
+    }
+
+    /// Moves `item` on `remote` to `name` in its folder as a transfer:
+    /// renaming a folder where the server cannot (S3).
+    pub(crate) fn start_move(
+        remote: Arc<dyn Remote>,
+        item: RemotePath,
+        name: EntryName,
+        cx: &App,
+    ) -> ferge_core::Result<TransferId> {
+        let transfers = cx.global::<Self>();
+        let _runtime = runtime::handle(cx).enter();
+        transfers.queue.enqueue_move(
+            remote,
+            item,
+            name,
             Arc::clone(&transfers.resolver) as Arc<dyn ConflictResolver>,
         )
     }

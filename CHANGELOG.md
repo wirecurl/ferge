@@ -20,14 +20,14 @@ All notable changes to ferge are listed here. The format follows
 - S3 and compatible storage (AWS, Cloudflare R2, Backblaze B2, MinIO): `s3://access-key@endpoint/
   bucket/folder`, and `s3+http://` for local servers after asking. `/` lists the buckets, folders
   list a page at a time, and the region is found out unless given (`?region=`). Large files go up
-  in parts, several at a time, and a paused or cancelled upload is aborted on the server, so no
-  unseen parts are left to pay for. Uploads never replace an object unasked (`If-None-Match`),
-  appear only once complete, and keep the source's modification time as `x-amz-meta-mtime`, as
-  rclone does. Renaming a file copies it on the server; folders are copied instead. The secret
-  key is asked for and saved like a password, and only once the server accepted it. Large
-  uploads go on where they stopped after a pause, a lost connection or a restart, as over SFTP
-  and FTP; a cancelled one is removed from the server, also when that has to wait until the
-  server can be reached again.
+  in parts, several at a time. Uploads never replace an object unasked (`If-None-Match`), appear
+  only once complete, and keep the source's modification time as `x-amz-meta-mtime`, as rclone
+  does. Renaming a file copies it on the server; renaming a folder moves its files one by one as
+  a transfer with progress. The secret key is asked for and saved like a password, and only once
+  the server accepted it. Large uploads go on where they stopped after a pause, a lost
+  connection or a restart, as over SFTP and FTP; a cancelled one is removed from the server, so
+  no unseen parts are left to pay for, also when that has to wait until the server can be
+  reached again.
 - WebDAV: `davs://user@host/folder`, and `dav://` over plain HTTP after asking; a server URL
   (`https://…`) works in the forms too, so Nextcloud is
   `davs://you@cloud.example.org/remote.php/dav/files/you`. Listings stream as they arrive,

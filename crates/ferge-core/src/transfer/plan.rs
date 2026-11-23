@@ -108,6 +108,9 @@ const PATH_LIMIT: usize = 4_096;
 pub(super) struct Plan {
     /// Folders to create on the target, parents first.
     pub(super) dirs: Vec<RemotePath>,
+    /// The folders they come from, parents first (a move removes them
+    /// afterwards); empty for plans restored from a journal.
+    pub(super) source_dirs: Vec<RemotePath>,
     pub(super) files: Vec<PlannedFile>,
 }
 
@@ -155,7 +158,11 @@ impl Plan {
                 planned
             })
             .collect();
-        Self { dirs, files }
+        Self {
+            dirs,
+            source_dirs: Vec::new(),
+            files,
+        }
     }
 
     /// The plan of a direct job ferge attaches to again: its files under
@@ -185,6 +192,7 @@ impl Plan {
         }
         Self {
             dirs: Vec::new(),
+            source_dirs: Vec::new(),
             files: planned,
         }
     }
@@ -231,6 +239,7 @@ impl Plan {
                 });
             }
             plan.dirs.push(target.clone());
+            plan.source_dirs.push(item.clone());
             let mut pending = vec![(item.clone(), target)];
             while let Some((dir, target)) = pending.pop() {
                 let mut listing = source.list(&dir);
@@ -266,6 +275,7 @@ impl Plan {
                     match entry.kind() {
                         EntryKind::Directory => {
                             plan.dirs.push(child_target.clone());
+                            plan.source_dirs.push(child.clone());
                             pending.push((child, child_target));
                         }
                         EntryKind::File => plan.files.push(PlannedFile::new(
@@ -400,10 +410,13 @@ pub(super) async fn top_level_targets(
 ) -> Result<Option<Vec<(RemotePath, EntryName)>>> {
     let mut targets = Vec::with_capacity(transfer.items.len());
     for item in &transfer.items {
-        let name = item
-            .file_name()
-            .and_then(|name| EntryName::new(name).ok())
-            .ok_or_else(|| Error::InvalidPath(item.as_str().into()))?;
+        let name = match &transfer.mode {
+            super::Mode::Move { name } => name.clone(),
+            super::Mode::Copy => item
+                .file_name()
+                .and_then(|name| EntryName::new(name).ok())
+                .ok_or_else(|| Error::InvalidPath(item.as_str().into()))?,
+        };
         let target = transfer.target_dir.join(&name);
         let is_folder =
             matches!(transfer.source().stat(item).await, Ok(metadata) if metadata.is_dir());

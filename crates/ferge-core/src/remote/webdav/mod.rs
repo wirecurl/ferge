@@ -437,6 +437,7 @@ impl Remote for WebDavRemote {
             atomic_writes: false,
             set_modified: false,
             permissions: false,
+            rename_folders: true,
         }
     }
 

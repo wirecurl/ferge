@@ -16,6 +16,7 @@ mod report;
 mod s3;
 mod stats;
 mod transfer;
+mod webdav;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,6 +41,10 @@ const LARGE_DIRECTORY: usize = 100_000;
 #[command(
     name = "ferge-bench",
     about = "Measures ferge against its performance budgets"
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches"
 )]
 struct Cli {
     /// The app binary. Defaults to the workspace's release build.
@@ -66,6 +71,9 @@ struct Cli {
     /// Only measure listings and throughput over S3.
     #[arg(long)]
     s3_only: bool,
+    /// Only measure listings and throughput over WebDAV.
+    #[arg(long)]
+    dav_only: bool,
 }
 
 fn workspace_root() -> PathBuf {
@@ -101,6 +109,10 @@ async fn run(cli: Cli) -> anyhow::Result<bool> {
         measure_s3(&root, cli.runs).await?;
         return Ok(true);
     }
+    if cli.dav_only {
+        measure_webdav(&root, cli.runs).await?;
+        return Ok(true);
+    }
     let binary = cli.app.unwrap_or_else(|| app::default_binary(&root));
     ensure!(
         binary.exists(),
@@ -128,6 +140,7 @@ async fn run(cli: Cli) -> anyhow::Result<bool> {
     measure_between(&ssh_config).await?;
     measure_ftp(&root, cli.runs).await?;
     measure_s3(&root, cli.runs).await?;
+    measure_webdav(&root, cli.runs).await?;
     let ui = measure_ui(&app).await?;
     let verdicts = verdicts(&startup, &core, &ui);
     println!();
@@ -266,6 +279,41 @@ async fn measure_s3(root: &Path, runs: usize) -> anyhow::Result<()> {
     .await?;
     print_throughput(&result, "curl");
     let small = transfer::small_files(&remote, scratch).await?;
+    print_small_files(&small);
+    Ok(())
+}
+
+/// The listing of `many/` and throughput over WebDAV (HTTPS); reported,
+/// as there is no budget for them.
+async fn measure_webdav(root: &Path, runs: usize) -> anyhow::Result<()> {
+    let state = root.join(".testserver");
+    println!("WebDAV over HTTPS (Apache), {runs} runs…");
+    let Some(remote) = webdav::connect(&state).await? else {
+        println!("  skipped: nothing answers on port {}", webdav::port());
+        return Ok(());
+    };
+    let many = RemotePath::parse("/many")?;
+    let listing = core::listing(&remote, &many, runs).await?;
+    ensure!(
+        listing.entries == LARGE_DIRECTORY,
+        "expected {LARGE_DIRECTORY} entries in {many}, found {}",
+        listing.entries
+    );
+    println!("  first chunk:     {}", listing.first_chunk);
+    println!("  complete:        {}", listing.complete);
+    let scratch = tempfile::tempdir()?;
+    let scratch = scratch.path();
+    let result = transfer::measure(&remote, scratch, |file| async move {
+        webdav::curl_get(&file, transfer::SIZE, scratch).await
+    })
+    .await?;
+    print_throughput(&result, "curl");
+    let small = transfer::small_files(&remote, scratch).await?;
+    print_small_files(&small);
+    Ok(())
+}
+
+fn print_small_files(small: &transfer::SmallFiles) {
     #[expect(
         clippy::cast_precision_loss,
         reason = "files per second need no exact count"
@@ -279,7 +327,6 @@ async fn measure_s3(root: &Path, runs: usize) -> anyhow::Result<()> {
         ms(small.download),
         rate(small.download)
     );
-    Ok(())
 }
 
 fn print_throughput(result: &transfer::Throughput, reference: &str) {

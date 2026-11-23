@@ -89,7 +89,8 @@ dirs, unicode, hidden files, symlinks incl. a dangling one). Tests that need the
 cargo build --release
 cargo run --release -p ferge-bench   # prints measurements and a budget table; exit 1 = budget missed
                                      # also reports transfer throughput (256 MiB up/down, vs. OpenSSH sftp)
-                                     # and FTP and S3 listings and throughput (vs. curl), S3 also 1,000 small files
+                                     # and FTP, S3 and WebDAV listings and throughput (vs. curl),
+                                     # S3 and WebDAV also 1,000 small files
 ```
 
 The harness starts the release binary in hidden `--bench startup|interaction` modes. The app
@@ -98,7 +99,7 @@ every frame, which the harness attributes to the preceding input. Frame budget: 
 
 `cargo run --release -p ferge-bench -- --between-only` only compares the routes between the two
 test servers (through this computer, direct push and pull, within one server); `--ftp-only` only
-measures FTP, `--s3-only` only S3.
+measures FTP, `--s3-only` only S3, `--dav-only` only WebDAV.
 
 Running the app against the test server: `cargo run -- -F .testserver/ssh_config sftp://ferge-test/home/ferge/many`,
 or over FTP `cargo run -- ftp://ferge@127.0.0.1:2121/home/ferge/many` (password `ferge`), or S3

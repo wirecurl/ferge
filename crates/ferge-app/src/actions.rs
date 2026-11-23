@@ -70,6 +70,8 @@ actions!(
         Paste,
         /// Copies the selection into the folder of the other pane.
         CopyToOtherPane,
+        /// Syncs the other pane's folder to this one's, after a preview.
+        SyncFolders,
         /// Moves the keyboard focus to the other pane.
         FocusOtherPane,
         NewFolder,

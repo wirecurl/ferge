@@ -205,6 +205,8 @@ Richtungen Upload, Download, Mirror. Vorschau als Dry-Run vor der Ausführung, L
 
 **Oberfläche:** „Synchronisieren…“ in der Befehlspalette und im Menü der Pfadleiste, bei zwei Bereichen: Quelle ist der aktive Bereich, Ziel der andere. Ein Dialog mit Richtung (umkehrbar), Modus, Ignore-Mustern (die zuletzt benutzten, vorbelegt mit `.DS_Store`, `Thumbs.db`, `desktop.ini`), „Vergleichen“, danach der Vorschau mit den Zahlen und aufklappbaren Listen und „Synchronisieren“.
 
+Stand: Vergleich (`ferge_core::sync`), Ausführung (`TransferQueue::enqueue_sync`) und Dialog sind da, wie oben beschrieben. Derselbe Rundlauf läuft gegen jedes Protokoll der Testserver: einen Baum spiegeln, direkt danach nichts mehr finden, dann eine Änderung und eine Löschung erkennen und ausführen. Offen: der Modus ist in der Oberfläche nur mit der Maus wählbar (wie alle `segmented`-Auswahlen), und ein Vergleich von `many/` gegen eine veränderte Kopie als Messung in `ferge-bench`.
+
 Fertig, wenn: Ein Ordner von `many/` wird gegen eine leicht veränderte Kopie auf jedem Protokoll verglichen, die Vorschau stimmt Datei für Datei mit dem überein, was danach geschieht, Spiegeln löscht nichts Ignoriertes und nichts, was sich seit der Vorschau geändert hat, und ein zweiter Vergleich direkt danach findet nichts mehr zu tun.
 
 ### Phase 6 – Komfort und Auslieferung

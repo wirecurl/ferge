@@ -120,6 +120,9 @@ list.
   unasked, and keep their modification time (as `x-amz-meta-mtime`, like rclone).
 - **WebDAV** (Nextcloud, ownCloud, Apache, many NAS) with listings that show as they arrive,
   streamed uploads, Digest and Basic logins, and renames that never replace unasked.
+- **Folder sync** between any two sides: update or mirror, with a preview of every change before
+  anything happens, ignore patterns as in `.gitignore`, and deletions only of what the preview
+  showed.
 - **Strict host key checking** with OpenSSH semantics: hashed names, wildcards, `@revoked`.
   Unknown keys are confirmed, changed keys are refused.
 - **Safe transfers:** files are written as `name.ferge-part` and renamed when complete, keeping
@@ -269,7 +272,7 @@ that every portal backend provides), including the text scaling factor.
 ferge 0.1.0 is the first release: browsing, previews, file operations and transfers over SFTP,
 with favorites, history, saved passwords and working as root. FTP, FTPS, S3-compatible
 storage (AWS, R2, B2, MinIO) and WebDAV are done on `main` and come with the next release.
-Next up is folder sync with a dry run before anything changes. The full plan is in
+Folder sync with a preview before anything changes is done too. The full plan is in
 [PLAN.md](PLAN.md).
 
 ## Development

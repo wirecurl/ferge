@@ -125,6 +125,12 @@ pub(crate) fn commands() -> Vec<Command> {
             IconName::ArrowRight,
         ),
         (
+            "Sync folders…",
+            Box::new(actions::SyncFolders),
+            list,
+            IconName::FolderSync,
+        ),
+        (
             "Copy address",
             Box::new(actions::CopyAddress),
             list,

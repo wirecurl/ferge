@@ -42,6 +42,10 @@ const TEMPLATE: &str = r#"# ferge settings. Changes take effect as soon as the f
 # font        interface font, such as "Inter"; default: the desktop's
 # font-size   interface font size in pixels, such as 13; default: the desktop's
 # mono-font   font for fixed-width text, such as "JetBrains Mono"
+#
+# [sync]
+# ignore      the patterns syncing leaves alone, one per line, as in .gitignore;
+#             the sync dialog keeps the last ones used here
 
 [appearance]
 "#;
@@ -129,10 +133,19 @@ pub struct Appearance {
     pub mono_font: Option<String>,
 }
 
+/// How syncing starts out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncSettings {
+    /// The ignore patterns last used, one per line; `None` for ferge's
+    /// suggestion.
+    pub ignore: Option<String>,
+}
+
 /// Everything the settings file holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub appearance: Appearance,
+    pub sync: SyncSettings,
 }
 
 /// A value in the file that was ignored, with the reason.
@@ -164,11 +177,14 @@ pub enum Change {
     Font(Option<String>),
     FontSize(Option<f32>),
     MonoFont(Option<String>),
+    SyncIgnore(Option<String>),
 }
 
-/// Keys of the `[appearance]` table.
+/// Keys of the `[appearance]` and `[sync]` tables.
 mod key {
     pub(super) const APPEARANCE: &str = "appearance";
+    pub(super) const SYNC: &str = "sync";
+    pub(super) const IGNORE: &str = "ignore";
     pub(super) const THEME: &str = "theme";
     pub(super) const FONT: &str = "font";
     pub(super) const FONT_SIZE: &str = "font-size";
@@ -398,7 +414,10 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 fn read_settings(document: &DocumentMut) -> Loaded {
     let mut problems = Vec::new();
-    let mut settings = Settings::default();
+    let mut settings = Settings {
+        sync: read_sync(document, &mut problems),
+        ..Settings::default()
+    };
     let Some(appearance) = document.get(key::APPEARANCE) else {
         return Loaded { settings, problems };
     };
@@ -453,6 +472,35 @@ fn read_settings(document: &DocumentMut) -> Loaded {
     Loaded { settings, problems }
 }
 
+/// The `[sync]` table.
+fn read_sync(document: &DocumentMut, problems: &mut Vec<Problem>) -> SyncSettings {
+    let mut sync = SyncSettings::default();
+    let Some(table) = document.get(key::SYNC) else {
+        return sync;
+    };
+    let Some(table) = table.as_table_like() else {
+        problems.push(Problem {
+            key: key::SYNC.to_owned(),
+            message: "must be a table".to_owned(),
+        });
+        return sync;
+    };
+    for (name, item) in table.iter() {
+        match (name, item.as_str()) {
+            (key::IGNORE, Some(patterns)) => sync.ignore = Some(patterns.to_owned()),
+            (key::IGNORE, None) => problems.push(Problem {
+                key: format!("{}.{name}", key::SYNC),
+                message: "must be text, one pattern per line".to_owned(),
+            }),
+            _ => problems.push(Problem {
+                key: format!("{}.{name}", key::SYNC),
+                message: "is not a setting".to_owned(),
+            }),
+        }
+    }
+    sync
+}
+
 /// An integer or float as `f32`.
 fn number(item: &Item) -> Option<f32> {
     #[expect(
@@ -467,17 +515,19 @@ fn number(item: &Item) -> Option<f32> {
 }
 
 fn write_change(document: &mut DocumentMut, change: &Change) {
+    let table_name = match change {
+        Change::SyncIgnore(_) => key::SYNC,
+        _ => key::APPEARANCE,
+    };
     let root = document.as_table_mut();
-    if !root.get(key::APPEARANCE).is_some_and(Item::is_table_like) {
-        root.insert(key::APPEARANCE, Item::Table(Table::new()));
+    if !root.get(table_name).is_some_and(Item::is_table_like) {
+        root.insert(table_name, Item::Table(Table::new()));
     }
-    let Some(appearance) = root
-        .get_mut(key::APPEARANCE)
-        .and_then(Item::as_table_like_mut)
-    else {
+    let Some(appearance) = root.get_mut(table_name).and_then(Item::as_table_like_mut) else {
         return;
     };
     let (name, new_value) = match change {
+        Change::SyncIgnore(patterns) => (key::IGNORE, patterns.as_deref().map(value)),
         Change::Theme(ThemePreference::System) => (key::THEME, None),
         Change::Theme(theme) => (key::THEME, Some(value(theme.as_str()))),
         Change::Font(family) => (key::FONT, family.as_deref().map(value)),
@@ -554,6 +604,25 @@ mod tests {
                 .font_size,
             Some(14.0)
         );
+    }
+
+    #[test]
+    fn keeps_the_sync_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file(&dir);
+        file.create_if_missing().unwrap();
+        let loaded = file
+            .apply(&Change::SyncIgnore(Some("*.tmp\nnode_modules/".into())))
+            .unwrap();
+        assert_eq!(loaded.problems, []);
+        assert_eq!(
+            loaded.settings.sync.ignore.as_deref(),
+            Some("*.tmp\nnode_modules/")
+        );
+        assert_eq!(file.load().unwrap().settings.sync, loaded.settings.sync);
+        let cleared = file.apply(&Change::SyncIgnore(None)).unwrap();
+        assert_eq!(cleared.settings.sync.ignore, None);
+        assert_eq!(parse("[sync]\nignore = 3\n").problems.len(), 1);
     }
 
     #[test]

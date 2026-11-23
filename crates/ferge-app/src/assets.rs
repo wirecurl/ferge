@@ -39,6 +39,7 @@ gpui_component_assets::icon_assets!(
         PanelsTopLeft,
         Clock,
         ShieldUser,
+        FolderSync,
         // Protocols.
         Server,
         Database,

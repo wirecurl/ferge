@@ -954,6 +954,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_left))
             .on_action(cx.listener(Self::on_focus_right))
             .on_action(cx.listener(Self::on_copy_to_other_pane))
+            .on_action(cx.listener(|this, _: &actions::SyncFolders, window, cx| {
+                this.open_sync(window, cx);
+            }))
             .on_action(cx.listener(Self::on_preview))
             .capture_action(cx.listener(Self::on_copy_text))
             .on_action(cx.listener(Self::on_toggle_palette))

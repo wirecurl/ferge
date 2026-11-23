@@ -291,7 +291,8 @@ impl Session {
                         .action_context(focus.clone())
                         .menu("Go to folder…", Box::new(actions::GoToFolder))
                         .menu("Refresh", Box::new(actions::Refresh))
-                        .menu("Copy address", Box::new(actions::CopyAddress));
+                        .menu("Copy address", Box::new(actions::CopyAddress))
+                        .menu("Sync folders…", Box::new(actions::SyncFolders));
                 }
                 let add = {
                     let this = this.clone();

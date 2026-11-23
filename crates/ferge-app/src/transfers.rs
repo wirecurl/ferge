@@ -315,6 +315,23 @@ impl Transfers {
         )
     }
 
+    /// Does what a sync `preview` showed, as a transfer.
+    pub(crate) fn start_sync(
+        source: Arc<dyn Remote>,
+        target: Arc<dyn Remote>,
+        preview: &ferge_core::sync::SyncPreview,
+        cx: &App,
+    ) -> ferge_core::Result<TransferId> {
+        let transfers = cx.global::<Self>();
+        let _runtime = runtime::handle(cx).enter();
+        transfers.queue.enqueue_sync(
+            source,
+            target,
+            preview,
+            Arc::clone(&transfers.resolver) as Arc<dyn ConflictResolver>,
+        )
+    }
+
     pub(crate) fn pause(id: TransferId, cx: &App) {
         Self::queue(cx).pause(id);
     }

@@ -20,6 +20,7 @@ mod server_form;
 mod session;
 mod settings_window;
 mod style;
+mod sync_dialog;
 mod transfers;
 mod vault;
 mod workspace;

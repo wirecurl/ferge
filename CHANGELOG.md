@@ -38,6 +38,14 @@ All notable changes to ferge are listed here. The format follows
   the folder instead of a question per file; on S3 an upload takes three requests instead of
   four (two of them at once), a download two instead of three. Objects whose
   names begin or end with spaces are listed but left alone, rather than mistaken for others.
+- Sync folders (command palette or the path bar's menu, with two panes): the active pane's
+  folder is the source, the other one the target, and either way round. Update copies new and
+  changed files; Mirror also deletes in the target what the source does not have. A comparison
+  shows first what would happen and changes nothing; the sync then does exactly that, as a
+  transfer with progress, pause and cancel, on any two sides. Ignore patterns as in `.gitignore`
+  leave files alone on both sides and are kept for next time. Mirroring deletes only once every
+  copy went well, never a file changed since the comparison, and asks again before deleting most
+  of the target.
 - Servers show their protocol in the lists, tabs and the path bar: a terminal for SFTP, a server
   for FTP, a database for S3, a cloud for WebDAV.
 - A connection that fails says where it stopped and what to check: a name that was not found, a

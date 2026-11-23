@@ -29,6 +29,8 @@ use crate::prompts::{
     TrustQuestion,
 };
 use crate::style::{self, TypeScale as _};
+use crate::sync_dialog::{SyncDialog, SyncEvent};
+use crate::transfers::Transfers;
 
 /// Key context of the question overlay.
 const PROMPT_CONTEXT: &str = "FergePrompt";
@@ -102,6 +104,10 @@ impl ActivePrompt {
 pub(super) enum Dialog {
     Editor {
         editor: Entity<BookmarkEditor>,
+        _events: Subscription,
+    },
+    Sync {
+        dialog: Entity<SyncDialog>,
         _events: Subscription,
     },
     FolderName {
@@ -482,6 +488,63 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens the sync dialog for the folders of the active pane (the
+    /// source) and the other one (the target).
+    pub(super) fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let side = |session: &Entity<crate::session::Session>, cx: &App| {
+            let browser = session.read(cx).browser()?.read(cx);
+            Some(crate::sync_dialog::Side {
+                remote: std::sync::Arc::clone(browser.remote()),
+                path: browser.path().clone(),
+                label: if browser.remote().is_local() {
+                    "This computer".to_owned()
+                } else {
+                    browser.remote_label().to_owned()
+                },
+            })
+        };
+        let source = side(tab.active(), cx);
+        let target = tab.other().and_then(|other| side(other, cx));
+        let (Some(source), Some(target)) = (source, target) else {
+            self.notice(
+                "Syncing needs two folders: open the second pane (Ctrl+\\) on the folder to \
+                 sync with."
+                    .into(),
+            );
+            return;
+        };
+        let dialog = cx.new(|cx| SyncDialog::new(source, target, window, cx));
+        let events = cx.subscribe_in(&dialog, window, |this, _, event: &SyncEvent, window, cx| {
+            if let SyncEvent::Start {
+                source,
+                target,
+                preview,
+            } = event
+            {
+                match Transfers::start_sync(
+                    std::sync::Arc::clone(source),
+                    std::sync::Arc::clone(target),
+                    preview,
+                    cx,
+                ) {
+                    Ok(_) => this.transfers_open = true,
+                    Err(error) => this.notice(error.to_string()),
+                }
+            }
+            this.close_dialog(window, cx);
+        });
+        self.dialog = Some(Dialog::Sync {
+            dialog,
+            _events: events,
+        });
+        // Enter and Escape go to the dialog, not to the panes below it.
+        window.focus(&self.prompt_focus, cx);
+        cx.notify();
+    }
+
     pub(super) fn ask_folder_name(
         &mut self,
         purpose: FolderPurpose,
@@ -674,14 +737,18 @@ impl Workspace {
 
     /// Enter confirms a question; other dialogs handle Enter in their fields.
     fn confirm_dialog(&mut self, _: &ConfirmDialog, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
-            self.run_confirmed(window, cx);
+        match &self.dialog {
+            Some(Dialog::Confirm { .. }) => self.run_confirmed(window, cx),
+            Some(Dialog::Sync { dialog, .. }) => dialog.update(cx, SyncDialog::confirm),
+            _ => {}
         }
     }
 
     fn cancel_dialog(&mut self, _: &CancelDialog, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Editor { editor, .. }) = &self.dialog {
             editor.update(cx, |_, cx| BookmarkEditor::cancel(cx));
+        } else if let Some(Dialog::Sync { dialog, .. }) = &self.dialog {
+            dialog.update(cx, |_, cx| SyncDialog::close(cx));
         } else {
             self.close_dialog(window, cx);
         }
@@ -728,6 +795,10 @@ impl Workspace {
                 Dialog::Editor { editor, .. } => {
                     Self::card(cx).w(style::em(37.)).child(editor.clone())
                 }
+                Dialog::Sync { dialog, .. } => Self::card(cx)
+                    .w(style::em(40.))
+                    .track_focus(&self.prompt_focus)
+                    .child(dialog.clone()),
                 Dialog::FolderName {
                     input,
                     purpose,

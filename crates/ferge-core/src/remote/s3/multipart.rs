@@ -109,17 +109,19 @@ impl Object {
     }
 
     /// Copies `range` (first and last byte) of `source` (`/bucket/key`,
-    /// encoded) into part `number`; returns its ETag.
+    /// encoded) into part `number`, if the source is still the version
+    /// with `etag`; returns the part's ETag.
     pub(super) async fn copy_part(
         &self,
         id: &str,
         number: u32,
-        source: &str,
+        (source, etag): (&str, &str),
         range: (u64, u64),
     ) -> Result<String> {
         let query = format!("partNumber={number}&uploadId={}", encode(id));
         let headers = [
             ("x-amz-copy-source", source.to_owned()),
+            ("x-amz-copy-source-if-match", etag.to_owned()),
             (
                 "x-amz-copy-source-range",
                 format!("bytes={}-{}", range.0, range.1),
@@ -137,6 +139,42 @@ impl Object {
             path: self.path.clone(),
             message: "the server copied a part without confirming it".into(),
         })
+    }
+
+    /// Copies `source` (`/bucket/key`, encoded) here whole, if it is still
+    /// the version with `etag`, with its metadata; with `If-None-Match: *`
+    /// if `new_only`. [`Completion::Exists`] stands for either condition
+    /// failing: the caller tells which.
+    pub(super) async fn copy_whole(
+        &self,
+        (source, etag): (&str, &str),
+        new_only: bool,
+    ) -> Result<Completion> {
+        let mut headers = vec![
+            ("x-amz-copy-source", source.to_owned()),
+            ("x-amz-copy-source-if-match", etag.to_owned()),
+        ];
+        if new_only {
+            headers.push(("if-none-match", "*".to_owned()));
+        }
+        let answer = self
+            .http
+            .send_with(
+                ::http::Method::PUT,
+                &self.url,
+                &self.region,
+                &headers,
+                Bytes::new(),
+            )
+            .await
+            .map_err(http::once_connected)?;
+        match (answer.status, answer.code().as_deref()) {
+            // A copy can fail after the 200 has been sent.
+            (200..=299, None) => Ok(Completion::Done),
+            (412, _) | (_, Some("PreconditionFailed")) => Ok(Completion::Exists),
+            (501, _) | (_, Some("NotImplemented")) if new_only => Ok(Completion::ConditionUnknown),
+            _ => Err(self.refused(&answer)),
+        }
     }
 
     /// The parts of upload `id` on the server. `None` if the upload is

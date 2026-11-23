@@ -30,7 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
-use opendal::options::{CopyOptions, ReaderOptions};
+use opendal::options::ReaderOptions;
 use opendal::{ErrorKind, HttpTransporter, Operator};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -534,26 +534,28 @@ impl S3Remote {
     async fn writer(&self, path: &RemotePath, replace: bool) -> Result<writer::S3Writer> {
         let (bucket_name, key) = Self::object_place(path)?;
         let bucket = self.bucket(bucket_name).await?;
-        // What was found there a moment ago (a transfer checks first).
-        let recent = self.recent_check(bucket_name, key);
-        // A file `x` would hide a folder `x/` and everything in it.
-        let folder = match recent {
-            Some(checked) => checked.folder,
-            None => self.folder_exists(path, &bucket, key).await?,
-        };
-        if folder {
-            return Err(Error::AlreadyExists { path: path.clone() });
-        }
-        // Without the server's condition, ferge checks itself, so a new
-        // file never replaces one (with a window between the two).
-        if !replace && !self.inner.conditional_writes.load(Ordering::Relaxed) {
-            match recent {
-                Some(Checked { file: true, .. }) => {
-                    return Err(Error::AlreadyExists { path: path.clone() });
-                }
-                Some(_) => {}
-                None => self.ensure_absent(path, &bucket, key).await?,
+        // What is there now, or was found there a moment ago (a transfer
+        // checks first). A file `x` would hide a folder `x/` and everything
+        // in it; a new file must not replace one, also where the server
+        // ignores `If-None-Match`.
+        let (file, folder) = match self.recent_check(bucket_name, key) {
+            Some(checked) => (checked.file, checked.folder),
+            None if replace => (false, self.folder_exists(path, &bucket, key).await?),
+            None => {
+                let (file, folder) = futures::join!(
+                    self.ensure_absent(path, &bucket, key),
+                    self.folder_exists(path, &bucket, key)
+                );
+                let file = match file {
+                    Ok(()) => false,
+                    Err(Error::AlreadyExists { .. }) => true,
+                    Err(error) => return Err(error),
+                };
+                (file, folder?)
             }
+        };
+        if folder || (file && !replace) {
+            return Err(Error::AlreadyExists { path: path.clone() });
         }
         Ok(writer::S3Writer::new(
             self.clone(),
@@ -642,7 +644,16 @@ impl S3Remote {
         let writer = self.writer(path, replace).await?;
         let bucket = self.bucket(bucket_name).await?;
         let object = self.object(&bucket, key, path);
-        let Some(mut parts) = object.parts(&upload.id).await? else {
+        let parts = match object.parts(&upload.id).await {
+            Ok(parts) => parts,
+            Err(error) if error.is_connection_lost() => return Err(error),
+            // Not allowed to look (or otherwise refused): start again.
+            Err(error) => {
+                tracing::debug!(%path, %error, "cannot list the parts of the S3 upload");
+                return nothing;
+            }
+        };
+        let Some(mut parts) = parts else {
             // Gone from the server (aborted, or expired by a rule).
             uploads::ended(&upload.id);
             return nothing;
@@ -681,11 +692,7 @@ impl S3Remote {
             return;
         };
         let path = RemotePath::root();
-        match self
-            .object(&bucket, &upload.key, &path)
-            .abort(&upload.id)
-            .await
-        {
+        match abort_fully(&self.object(&bucket, &upload.key, &path), &upload.id).await {
             Ok(()) => uploads::ended(&upload.id),
             Err(error) => {
                 tracing::debug!(key = %upload.key, %error, "could not abort an S3 upload yet");
@@ -698,20 +705,26 @@ impl S3Remote {
     /// among them), which a copy in parts does not take over by itself.
     async fn copy_in_parts(
         &self,
-        bucket_name: &str,
-        (from, source): (&RemotePath, &str),
-        (to, target): (&RemotePath, &str),
+        (bucket_name, (from, source), (to, target)): (
+            &str,
+            (&RemotePath, &str),
+            (&RemotePath, &str),
+        ),
         replace: bool,
+        original: &opendal::Metadata,
+        etag: &str,
     ) -> Result<()> {
         let bucket = self.bucket(bucket_name).await?;
-        let original = bucket
-            .operator
-            .stat(source)
-            .await
-            .map_err(|error| object_error(from, &error))?;
         let mut headers: Vec<(String, String)> = Vec::new();
-        if let Some(content_type) = original.content_type() {
-            headers.push(("content-type".into(), content_type.to_owned()));
+        for (name, value) in [
+            ("content-type", original.content_type()),
+            ("content-encoding", original.content_encoding()),
+            ("content-disposition", original.content_disposition()),
+            ("cache-control", original.cache_control()),
+        ] {
+            if let Some(value) = value {
+                headers.push((name.into(), value.to_owned()));
+            }
         }
         for (name, value) in original.user_metadata().into_iter().flatten() {
             headers.push((format!("x-amz-meta-{name}"), value.to_owned()));
@@ -733,18 +746,22 @@ impl S3Remote {
             part_size: 0,
             discard: true,
         });
-        let result = self
+        let source_version = copy_source(bucket_name, source);
+        let mut result = self
             .copy_parts(
                 &object,
                 &id,
-                bucket_name,
-                source,
+                (&source_version, etag),
                 original.content_length(),
                 replace,
             )
             .await;
+        if result.is_err() && self.source_changed(&bucket, source, etag).await {
+            // A part refused for its condition: the source changed.
+            result = Err(changed_meanwhile(from));
+        }
         if result.is_err()
-            && let Err(error) = object.abort(&id).await
+            && let Err(error) = abort_fully(&object, &id).await
         {
             tracing::debug!(path = %to, %error, "could not abort the copy yet");
             return result;
@@ -759,17 +776,10 @@ impl S3Remote {
         &self,
         object: &multipart::Object,
         id: &str,
-        bucket: &str,
-        source: &str,
+        (copy_source, etag): (&str, &str),
         size: u64,
         replace: bool,
     ) -> Result<()> {
-        let encoded = source
-            .split('/')
-            .map(encode_segment)
-            .collect::<Vec<_>>()
-            .join("/");
-        let copy_source = format!("/{}/{encoded}", encode_segment(bucket));
         // At most 10,000 parts of at most 5 GiB.
         let part = size
             .div_ceil(9_000)
@@ -784,10 +794,13 @@ impl S3Remote {
             .collect();
         let mut parts = Vec::with_capacity(ranges.len());
         let mut copies = futures::stream::iter(ranges.into_iter().map(|(number, range)| {
-            let (object, copy_source, id) = (object.clone(), copy_source.clone(), id.to_owned());
+            let (object, copy_source, id) = (object.clone(), copy_source.to_owned(), id.to_owned());
+            let etag = etag.to_owned();
             async move {
-                let etag = object.copy_part(&id, number, &copy_source, range).await?;
-                Ok::<_, Error>((number, etag))
+                let part = object
+                    .copy_part(&id, number, (&copy_source, &etag), range)
+                    .await?;
+                Ok::<_, Error>((number, part))
             }
         }))
         .buffer_unordered(self.inner.options.parallel_parts.max(1));
@@ -818,7 +831,12 @@ impl S3Remote {
 
     /// Copies the file `from` to `to` on the server; replaces `to` only if
     /// `replace`.
-    async fn copy_object(&self, from: &RemotePath, to: &RemotePath, replace: bool) -> Result<()> {
+    async fn copy_object(
+        &self,
+        from: &RemotePath,
+        to: &RemotePath,
+        replace: bool,
+    ) -> Result<String> {
         let (
             Place::Object {
                 bucket,
@@ -848,32 +866,109 @@ impl S3Remote {
             // Servers that ignore the condition would replace it.
             self.ensure_free(to, bucket, target).await?;
         }
-        if metadata.size > self.inner.options.copy_limit {
-            return self
-                .copy_in_parts(bucket, (from, source), (to, target), replace)
-                .await;
+        // The version copied: every request of the copy insists on it, and
+        // the original is deleted only while it is still this one.
+        let handle = self.bucket(bucket).await?;
+        let original = handle
+            .operator
+            .stat(source)
+            .await
+            .map_err(|error| object_error(from, &error))?;
+        let etag = original
+            .etag()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Remote {
+                path: from.clone(),
+                message: "the server names no version (ETag) of it".into(),
+            })?;
+        if original.content_length() > self.inner.options.copy_limit {
+            let parts = (bucket, (from, source), (to, target));
+            self.copy_in_parts(parts, replace, &original, &etag).await?;
+            return Ok(etag);
         }
-        let operator = self.bucket(bucket).await?.operator;
-        let conditional = !replace && self.inner.conditional_copies.load(Ordering::Relaxed);
-        let options = CopyOptions {
-            if_not_exists: conditional,
-            ..CopyOptions::default()
-        };
-        match operator.copy_options(source, target, options).await {
-            Ok(_) => Ok(()),
-            Err(error) if conditional && is_not_implemented(&error) => {
-                self.inner
-                    .conditional_copies
-                    .store(false, Ordering::Relaxed);
-                operator
-                    .copy(source, target)
-                    .await
-                    .map(drop)
-                    .map_err(|error| object_error(to, &error))
-            }
-            Err(error) => Err(object_error(to, &error)),
+        let object = self.object(&handle, target, to);
+        let copy_source = copy_source(bucket, source);
+        let new_only = !replace && self.inner.conditional_copies.load(Ordering::Relaxed);
+        let mut outcome = object.copy_whole((&copy_source, &etag), new_only).await?;
+        if matches!(outcome, multipart::Completion::ConditionUnknown) {
+            self.inner
+                .conditional_copies
+                .store(false, Ordering::Relaxed);
+            outcome = object.copy_whole((&copy_source, &etag), false).await?;
+        }
+        match outcome {
+            multipart::Completion::Done => Ok(etag),
+            _ if self.source_changed(&handle, source, &etag).await => Err(changed_meanwhile(from)),
+            _ => Err(Error::AlreadyExists { path: to.clone() }),
         }
     }
+
+    /// Whether `source` is no longer the version with `etag`.
+    async fn source_changed(&self, bucket: &Bucket, source: &str, etag: &str) -> bool {
+        match bucket.operator.stat(source).await {
+            Ok(now) => now.etag() != Some(etag),
+            Err(_) => true,
+        }
+    }
+
+    /// Deletes `from` after it was copied, if it is still the version with
+    /// `etag`: one that was replaced meanwhile stays (the server is told
+    /// too, for those that check `If-Match` on deletes).
+    async fn delete_copied(&self, from: &RemotePath, etag: &str) -> Result<()> {
+        let (bucket, key) = Self::object_place(from)?;
+        let operator = self.bucket(bucket).await?.operator;
+        match operator.stat(key).await {
+            Ok(now) if now.etag() == Some(etag) => {}
+            Ok(_) => return Err(changed_meanwhile(from)),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(object_error(from, &error)),
+        }
+        let options = opendal::options::DeleteOptions {
+            if_match: Some(etag.to_owned()),
+            ..opendal::options::DeleteOptions::default()
+        };
+        match operator.delete_options(key, options).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::ConditionNotMatch => {
+                Err(changed_meanwhile(from))
+            }
+            Err(error) => Err(object_error(from, &error)),
+        }
+    }
+}
+
+/// `/bucket/key`, encoded, as `x-amz-copy-source` wants it.
+fn copy_source(bucket: &str, key: &str) -> String {
+    let key = key
+        .split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/{}/{key}", encode_segment(bucket))
+}
+
+/// The error for a file that was replaced while it was renamed.
+fn changed_meanwhile(path: &RemotePath) -> Error {
+    Error::Remote {
+        path: path.clone(),
+        message: "was replaced while it was renamed; it stays, and the new name has the \
+                  earlier version"
+            .into(),
+    }
+}
+
+/// Aborts upload `id` of `object` until the server lists no parts of it
+/// any more: parts that were still on their way when it was aborted may
+/// arrive after, and AWS asks to abort again then.
+async fn abort_fully(object: &multipart::Object, id: &str) -> Result<()> {
+    for _ in 0..3 {
+        object.abort(id).await?;
+        match object.parts(id).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(_)) | Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    object.abort(id).await
 }
 
 /// OpenDAL's HTTP transport, which bounds the answers OpenDAL reads whole
@@ -1367,8 +1462,8 @@ impl Remote for S3Remote {
         if from == to {
             return self.stat(from).await.map(drop);
         }
-        self.copy_object(from, to, false).await?;
-        self.delete_file(from).await
+        let etag = self.copy_object(from, to, false).await?;
+        self.delete_copied(from, &etag).await
     }
 
     async fn rename_replace(&self, from: &RemotePath, to: &RemotePath) -> Result<()> {
@@ -1376,8 +1471,8 @@ impl Remote for S3Remote {
         if from == to {
             return self.stat(from).await.map(drop);
         }
-        self.copy_object(from, to, true).await?;
-        self.delete_file(from).await
+        let etag = self.copy_object(from, to, true).await?;
+        self.delete_copied(from, &etag).await
     }
 
     async fn set_modified(&self, _path: &RemotePath, _time: SystemTime) -> Result<()> {
@@ -1883,6 +1978,9 @@ mod tests {
             if method == "DELETE" && deletes == 1 {
                 // The first abort finds no server.
                 Vec::new()
+            } else if method == "GET" && target.contains("uploadId=") {
+                // Aborted: the upload is gone.
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
             } else if method == "DELETE" {
                 b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
             } else {
@@ -1920,6 +2018,58 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(deletes, ["DELETE /b/dir/k?uploadId=offline-1"; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_is_refused_where_the_server_ignores_the_condition() {
+        // `x` is there; the server would take any upload.
+        let (port, _, _server) = fake_server(|method, target, _| {
+            if method == "HEAD" && target == "/b/x" {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n".to_vec()
+            } else if method == "HEAD" && target.starts_with("/b/") {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if method == "GET" {
+                ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+            } else {
+                ok("")
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote(port, &dir.path().join("known")).await;
+        let x = RemotePath::parse("/b/x").unwrap();
+        assert!(matches!(
+            remote.open_writer(&x, 0).await.err(),
+            Some(Error::AlreadyExists { .. })
+        ));
+        assert!(remote.open_replacing_writer(&x).await.is_ok());
+        let y = RemotePath::parse("/b/y").unwrap();
+        assert!(remote.open_writer(&y, 0).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_parts_may_not_be_listed_starts_again() {
+        let (port, _, _server) = fake_server(|method, target, _| {
+            if method == "GET" && target.contains("uploadId=") {
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if method == "HEAD" && target.starts_with("/b/") {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if method == "GET" {
+                ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+            } else {
+                ok("")
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote(port, &dir.path().join("known")).await;
+        uploads::started(uploads::tests::upload(&remote.server(), "big", "refused-1"));
+        let big = RemotePath::parse("/b/big").unwrap();
+        assert!(matches!(
+            remote.resume_writer(&big, 16 << 20, false).await.err(),
+            Some(Error::Unsupported(_))
+        ));
+        uploads::ended("refused-1");
     }
 
     /// A server that answers like S3 for the object `/b/k`, but breaks off

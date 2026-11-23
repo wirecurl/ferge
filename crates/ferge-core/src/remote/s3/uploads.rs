@@ -32,12 +32,15 @@ struct Record {
     uploads: Vec<Upload>,
     file: Option<PathBuf>,
     loaded: bool,
+    /// The lock on the file, held while ferge runs.
+    lock: Option<std::fs::File>,
 }
 
 static RECORD: Mutex<Record> = Mutex::new(Record {
     uploads: Vec::new(),
     file: None,
     loaded: false,
+    lock: None,
 });
 
 /// The uploads this run of ferge is working on right now: never aborted as
@@ -76,10 +79,33 @@ fn is_busy(id: &str) -> bool {
 
 /// Keeps the record of unfinished S3 uploads in `file` from now on (the app
 /// sets this once; without it, the record lasts as long as ferge runs).
+/// Only one running ferge keeps the file: a second one, finding it locked,
+/// keeps its record in memory and never touches the uploads of the first.
 pub fn record_uploads_in(file: impl Into<PathBuf>) {
+    let file = file.into();
+    let locked = (|| {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(file.with_extension("lock"))?;
+        lock.try_lock().map_err(std::io::Error::other)?;
+        Ok::<_, std::io::Error>(lock)
+    })();
     let mut record = lock();
-    record.file = Some(file.into());
-    record.loaded = false;
+    match locked {
+        Ok(lock) => {
+            record.file = Some(file);
+            record.lock = Some(lock);
+            record.loaded = false;
+        }
+        Err(error) => {
+            tracing::info!(file = %file.display(), %error, "another ferge keeps the S3 upload record; this one keeps its own in memory");
+        }
+    }
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Record> {
@@ -233,6 +259,17 @@ pub(super) mod tests {
             part_size: 16 << 20,
             discard: false,
         }
+    }
+
+    #[test]
+    fn only_one_process_holds_the_record_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = std::fs::File::create(dir.path().join("s3-uploads.lock")).unwrap();
+        lock.try_lock().unwrap();
+        // Another holder: the record stays in memory.
+        let before = super::lock().file.clone();
+        record_uploads_in(dir.path().join("s3-uploads"));
+        assert_eq!(super::lock().file, before);
     }
 
     #[test]

@@ -78,7 +78,9 @@ pub(super) async fn copy_files(transfer: &Arc<Transfer>, shared: &Arc<Shared>, p
                         // Written for nothing unless it goes to the same
                         // place after all (replacing what appeared there).
                         let chosen = lock(&file.state).destination.clone();
+                        let decided = !matches!(&outcome, Err(error) if error.is_connection_lost());
                         if let Some((written, _)) = written
+                            && decided
                             && chosen.map(|(path, _)| path) != Some(written.clone())
                         {
                             remove_written(&transfer, &written).await;

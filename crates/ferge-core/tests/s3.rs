@@ -1078,3 +1078,59 @@ async fn a_new_file_never_hides_or_replaces_anything() {
     }
     cleanup(&remote, &dir).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn a_file_replaced_while_it_is_renamed_is_never_mixed_or_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = S3Options {
+        secret_key: Some(SecretString::from(SECRET)),
+        // Copied in parts of 5 MiB, so that the copy takes a while.
+        copy_limit: 5 << 20,
+        parallel_parts: 1,
+        ..options(true, &dir.path().join("known"))
+    };
+    let remote = connect(options, &Scripted::new(&[])).await.unwrap();
+    let folder = scratch(&remote, "replaced").await;
+    let from = folder.join(&name("from.bin"));
+    let to = folder.join(&name("to.bin"));
+    let old: Bytes = vec![1_u8; 60 << 20].into();
+    let new: Bytes = vec![2_u8; 60 << 20].into();
+    for attempt in 0..5 {
+        let mut writer = remote.open_replacing_writer(&from).await.unwrap();
+        writer.write(old.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+        let renaming = {
+            let (remote, from, to) = (remote.clone(), from.clone(), to.clone());
+            tokio::spawn(async move { remote.rename(&from, &to).await })
+        };
+        tokio::time::sleep(Duration::from_millis(5 * attempt)).await;
+        let mut writer = remote.open_replacing_writer(&from).await.unwrap();
+        writer.write(new.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+        let renamed = renaming.await.unwrap();
+        // Never mixed: the new name has the old version whole, or nothing.
+        let source = remote.read_from(&from, 0).await;
+        match renamed {
+            Ok(()) => {
+                assert_eq!(read_all(&remote, &to, 0).await, old);
+                // The replacement came after the rename, or (on servers that
+                // ignore If-Match on deletes, as MinIO) within the one
+                // request between the last check and the delete.
+                if source.is_ok() {
+                    assert_eq!(read_all(&remote, &from, 0).await, new);
+                }
+            }
+            Err(error) => {
+                assert!(source.is_ok(), "{error:?}: the replaced file is gone");
+                assert_eq!(read_all(&remote, &from, 0).await, new, "{error:?}");
+                if remote.stat(&to).await.is_ok() {
+                    assert_eq!(read_all(&remote, &to, 0).await, old, "mixed");
+                }
+            }
+        }
+        let _ = remote.delete_file(&to).await;
+        assert!(!in_progress(&to).await);
+    }
+    cleanup(&remote, &folder).await;
+}

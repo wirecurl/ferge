@@ -26,6 +26,9 @@ const MAX_PARTS: u64 = 10_000;
 /// Parts of this size at most, so that a part's data fits in memory.
 const MAX_PART_SIZE: u64 = 512 * 1024 * 1024;
 
+/// The bytes of parts under way at once, at most (one part, if larger).
+const IN_FLIGHT_BYTES: u64 = 128 * 1024 * 1024;
+
 /// The part size for a file of `size` bytes: `default`, or larger so that
 /// the file fits into the parts S3 allows, with room to spare for a file
 /// that grows; whole MiB.
@@ -111,8 +114,11 @@ impl S3Writer {
         self.remote.object(&self.bucket, &self.key, &self.path)
     }
 
+    /// Parts under way at once: as configured, fewer for large parts, so
+    /// that a file holds at most about 128 MiB in memory.
     fn parallel(&self) -> usize {
-        self.remote.inner.options.parallel_parts.max(1)
+        let fit = usize::try_from(IN_FLIGHT_BYTES / self.part_size.max(1)).unwrap_or(1);
+        self.remote.inner.options.parallel_parts.min(fit).max(1)
     }
 
     /// Whether the end asks for `If-None-Match: *`.
@@ -282,7 +288,7 @@ impl S3Writer {
         );
         let object = self.object();
         let abort = async move {
-            match object.abort(&id).await {
+            match super::abort_fully(&object, &id).await {
                 Ok(()) => uploads::ended(&id),
                 Err(error) => {
                     tracing::debug!(path = %object.path, %error, "could not abort the S3 upload yet");

@@ -29,8 +29,8 @@ All notable changes to ferge are listed here. The format follows
   and FTP; a cancelled one is removed from the server, also when that has to wait until the
   server can be reached again.
 - Copying many files into a folder on a server checks which names are taken with one listing of
-  the folder instead of a question per file; on S3 an upload takes two requests instead of four,
-  a download two instead of three. Objects whose
+  the folder instead of a question per file; on S3 an upload takes three requests instead of
+  four (two of them at once), a download two instead of three. Objects whose
   names begin or end with spaces are listed but left alone, rather than mistaken for others.
 - Quick Connect and the favorite editor offer SFTP, FTP, FTPS and S3, with an endpoint, access
   key, secret key, bucket and region for S3; an address typed with a scheme picks the protocol

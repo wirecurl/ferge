@@ -123,9 +123,25 @@ impl Http {
         url: &str,
         region: &str,
     ) -> Result<Answer> {
-        let request = http::Request::builder()
-            .method(method)
-            .uri(url)
+        self.send_with(method, url, region, &[], Bytes::new()).await
+    }
+
+    /// Sends a request with `headers` and `body` to `url` (already
+    /// percent-encoded), signed for `region` unless anonymous. The body is
+    /// not part of the signature (`UNSIGNED-PAYLOAD`, as OpenDAL sends).
+    pub(super) async fn send_with(
+        &self,
+        method: http::Method,
+        url: &str,
+        region: &str,
+        headers: &[(&str, String)],
+        body: Bytes,
+    ) -> Result<Answer> {
+        let mut request = http::Request::builder().method(method).uri(url);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let request = request
             .body(())
             .map_err(|error| Error::protocol("building an S3 request", error))?;
         let (mut parts, ()) = request.into_parts();
@@ -135,11 +151,9 @@ impl Http {
                 .await
                 .map_err(|error| Error::protocol("signing an S3 request", error))?;
         }
-        let request = reqwest::Request::try_from(http::Request::from_parts(
-            parts,
-            reqwest::Body::from(Bytes::new()),
-        ))
-        .map_err(|error| Error::protocol("building an S3 request", error))?;
+        let request =
+            reqwest::Request::try_from(http::Request::from_parts(parts, reqwest::Body::from(body)))
+                .map_err(|error| Error::protocol("building an S3 request", error))?;
         let response = self
             .client
             .execute(request)
@@ -275,7 +289,7 @@ pub(super) fn parse_buckets(xml: &[u8]) -> Result<Vec<Bucket>> {
 }
 
 /// The text a text event or a reference (`&amp;`) stands for.
-fn text_of(event: &Event<'_>) -> Option<String> {
+pub(super) fn text_of(event: &Event<'_>) -> Option<String> {
     match event {
         Event::Text(text) => Some(text.xml10_content().into_owned()),
         Event::GeneralRef(reference) => {
@@ -430,85 +444,13 @@ fn form_decode(text: &str) -> Result<String> {
     String::from_utf8(decoded).map_err(|_| invalid())
 }
 
-/// A multipart upload in progress, from `ListMultipartUploads`.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Upload {
-    pub(super) key: String,
-    pub(super) id: String,
-    pub(super) initiated: Option<SystemTime>,
-}
-
-/// The uploads of a `ListMultipartUploadsResult`.
-pub(super) fn parse_uploads(xml: &[u8]) -> Result<Vec<Upload>> {
-    let mut reader = quick_xml::Reader::from_reader(xml);
-    let mut path: Vec<String> = Vec::new();
-    let mut uploads = Vec::new();
-    let mut current: Option<(String, String, String)> = None;
-    let mut text = String::new();
-    let mut buffer = Vec::new();
-    loop {
-        let event = reader
-            .read_event_into(&mut buffer)
-            .map_err(|error| Error::protocol("reading the uploads in progress", error))?;
-        match &event {
-            Event::Start(start) => {
-                let name = start.local_name().into_inner().to_owned();
-                if name == "Upload" {
-                    current = Some(Default::default());
-                }
-                path.push(name);
-                text.clear();
-            }
-            Event::Text(_) | Event::GeneralRef(_) => {
-                text.push_str(&text_of(&event).unwrap_or_default());
-            }
-            Event::End(_) => {
-                let parent = path.len().checked_sub(2).and_then(|index| path.get(index));
-                match (parent.map(String::as_str), path.last().map(String::as_str)) {
-                    (Some("Upload"), Some("Key")) => {
-                        if let Some(upload) = &mut current {
-                            upload.0.clone_from(&text);
-                        }
-                    }
-                    (Some("Upload"), Some("UploadId")) => {
-                        if let Some(upload) = &mut current {
-                            upload.1.clone_from(&text);
-                        }
-                    }
-                    (Some("Upload"), Some("Initiated")) => {
-                        if let Some(upload) = &mut current {
-                            upload.2.clone_from(&text);
-                        }
-                    }
-                    (_, Some("Upload")) => {
-                        if let Some((key, id, initiated)) = current.take() {
-                            uploads.push(Upload {
-                                key,
-                                id,
-                                initiated: parse_time(initiated.trim()),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-                path.pop();
-                text.clear();
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buffer.clear();
-    }
-    Ok(uploads)
-}
-
 /// An ISO 8601 time as S3 writes it, `2024-05-01T10:00:00.000Z`.
 pub(super) fn parse_time(text: &str) -> Option<SystemTime> {
     SystemTime::try_from(text.parse::<jiff::Timestamp>().ok()?).ok()
 }
 
 /// The text of the first `element` in an XML document.
-fn xml_text(xml: &[u8], element: &str) -> Option<String> {
+pub(super) fn xml_text(xml: &[u8], element: &str) -> Option<String> {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut inside = false;
@@ -598,23 +540,6 @@ mod tests {
         assert!(stuck.truncated && stuck.next.is_none());
         assert!(form_decode("bad%zz").is_err());
         assert!(form_decode("%ff").is_err());
-    }
-
-    #[test]
-    fn reads_uploads_in_progress() {
-        let xml = br"<ListMultipartUploadsResult><Bucket>b</Bucket><KeyMarker></KeyMarker>
-  <Upload><Key>a b</Key><UploadId>id-1</UploadId><Initiator><ID>x</ID></Initiator>
-    <Initiated>2024-05-01T10:00:00.000Z</Initiated></Upload>
-  <Upload><Key>c</Key><UploadId>id-2</UploadId></Upload>
-</ListMultipartUploadsResult>";
-        let uploads = parse_uploads(xml).unwrap();
-        assert_eq!(uploads.len(), 2);
-        assert_eq!(
-            (uploads[0].key.as_str(), uploads[0].id.as_str()),
-            ("a b", "id-1")
-        );
-        assert!(uploads[0].initiated.is_some());
-        assert_eq!(uploads[1].initiated, None);
     }
 
     #[test]

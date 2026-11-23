@@ -21,6 +21,7 @@ use ferge_core::interaction::{
 use ferge_core::remote::local::LocalRemote;
 use ferge_core::remote::s3::{S3Options, S3Remote};
 use ferge_core::tls::{Fingerprint, KnownCertificates, SystemTrust, TlsOptions};
+use ferge_core::transfer::route::QueueOptions;
 use ferge_core::transfer::{
     ConflictAction, FixedPolicy, TransferQueue, TransferRequest, TransferState,
 };
@@ -243,7 +244,7 @@ async fn asks_about_the_certificate_and_lists_buckets_and_folders() {
     assert_eq!(remote.home_dir().await.unwrap().as_str(), "/");
     assert!(remote.label().starts_with("ferge@127.0.0.1"));
     let capabilities = remote.capabilities();
-    assert!(capabilities.atomic_writes && !capabilities.resume_writes);
+    assert!(capabilities.atomic_writes && capabilities.resume_writes);
     assert!(!capabilities.permissions && !capabilities.set_modified);
 
     let buckets = names(&remote, &RemotePath::root()).await;
@@ -553,6 +554,34 @@ async fn raw(method: http::Method, path_and_query: &str, body: &'static [u8]) ->
     (response.status().as_u16(), response.text().await.unwrap())
 }
 
+/// The offsets a transfer went on from, as its trace says once it is
+/// written (in the background).
+async fn resumed_offsets(trace_file: &Path) -> Vec<u64> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let trace = loop {
+        let trace = std::fs::read_to_string(trace_file).unwrap_or_default();
+        if trace.contains("\"file.done\"") || Instant::now() > deadline {
+            break trace;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    trace
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["ev"] == "file.resume")
+        .filter_map(|event| event["offset"].as_u64())
+        .collect()
+}
+
+/// Whether an upload of `file` (in `ferge-empty`) is in progress.
+async fn in_progress(file: &RemotePath) -> bool {
+    let key = file.as_str().trim_start_matches("/ferge-empty/");
+    let key = quick_xml::escape::escape(key).into_owned();
+    uploads_in_progress("ferge-empty")
+        .await
+        .contains(&format!("<Key>{key}</Key>"))
+}
+
 /// The multipart uploads in progress in `bucket`, asked of the server.
 async fn uploads_in_progress(bucket: &str) -> String {
     let (status, text) = raw(http::Method::GET, &format!("/{bucket}?uploads"), b"").await;
@@ -829,7 +858,7 @@ async fn a_wrong_region_in_the_address_is_corrected() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the S3 test server (./testserver/up.sh)"]
-async fn a_paused_upload_leaves_no_parts_and_starts_again() {
+async fn a_paused_upload_goes_on_where_it_stopped_and_a_cancelled_one_leaves_nothing() {
     let (remote, _dir) = session().await;
     let s3: Arc<dyn Remote> = Arc::new(remote.clone());
     let local: Arc<dyn Remote> = Arc::new(LocalRemote::new());
@@ -838,9 +867,12 @@ async fn a_paused_upload_leaves_no_parts_and_starts_again() {
         .map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[1])
         .collect();
     std::fs::write(from.path().join("paused.bin"), &big).unwrap();
+    std::fs::write(from.path().join("cancelled.bin"), &big[..60_000_000]).unwrap();
     let up = scratch(&remote, "pause").await;
-
-    let (queue, _events) = TransferQueue::new(4);
+    let traces = tempfile::tempdir().unwrap();
+    let mut options = QueueOptions::new(4);
+    options.trace_dir = Some(traces.path().to_owned());
+    let (queue, _events) = TransferQueue::with_options(options);
     let snapshot = |queue: &TransferQueue, id| {
         queue
             .snapshot()
@@ -848,54 +880,156 @@ async fn a_paused_upload_leaves_no_parts_and_starts_again() {
             .find(|snapshot| snapshot.id == id)
             .unwrap()
     };
-    let id = queue.enqueue(
-        TransferRequest {
-            source: Arc::clone(&local),
-            items: vec![path(from.path().join("paused.bin").to_str().unwrap())],
-            target: Arc::clone(&s3),
-            target_dir: up.clone(),
-        },
-        Arc::new(FixedPolicy(ConflictAction::Skip)),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while snapshot(&queue, id).bytes_done < 40_000_000 {
-        assert!(Instant::now() < deadline, "{:?}", snapshot(&queue, id));
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    queue.pause(id);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while snapshot(&queue, id).state != TransferState::Paused {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let uploads = uploads_in_progress("ferge-empty").await;
-        if !uploads.contains("paused.bin") {
-            break;
+    let start = |name: &str| {
+        queue.enqueue(
+            TransferRequest {
+                source: Arc::clone(&local),
+                items: vec![path(from.path().join(name).to_str().unwrap())],
+                target: Arc::clone(&s3),
+                target_dir: up.clone(),
+            },
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        )
+    };
+    let pause_after = |id, bytes: u64| {
+        let queue = queue.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while snapshot(&queue, id).bytes_done < bytes {
+                assert!(Instant::now() < deadline, "{:?}", snapshot(&queue, id));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            queue.pause(id);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while snapshot(&queue, id).state != TransferState::Paused {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
-        assert!(Instant::now() < deadline, "still in progress: {uploads}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
+
+    // Paused: the parts stay on the server, the file is not there yet.
+    let id = start("paused.bin");
+    // Late enough for parts to be confirmed (four go up at a time).
+    pause_after(id, 90_000_000).await;
     let file = up.join(&name("paused.bin"));
     assert!(matches!(
         remote.stat(&file).await,
         Err(Error::NotFound { .. })
     ));
-
+    assert!(in_progress(&file).await);
+    // Resumed: it goes on from the parts on the server, and ends whole.
     queue.resume(id);
     let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let now = snapshot(&queue, id);
-        if now.state.is_settled() {
-            assert_eq!(now.state, TransferState::Completed, "{:?}", now.errors);
-            break;
-        }
+    while !snapshot(&queue, id).state.is_settled() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let done = snapshot(&queue, id);
+    assert_eq!(done.state, TransferState::Completed, "{:?}", done.errors);
     assert_eq!(read_all(&remote, &file, 0).await, big);
+    let resumed = resumed_offsets(&done.trace.unwrap()).await;
+    assert!(
+        resumed.len() == 1 && resumed[0] >= 16 << 20,
+        "went on from {resumed:?}"
+    );
+
+    // Cancelled while paused: the parts go.
+    let id = start("cancelled.bin");
+    pause_after(id, 30_000_000).await;
+    let cancelled = up.join(&name("cancelled.bin"));
+    assert!(in_progress(&cancelled).await);
+    queue.cancel(id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while in_progress(&cancelled).await || in_progress(&file).await {
+        assert!(Instant::now() < deadline, "still in progress");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(matches!(
+        remote.stat(&cancelled).await,
+        Err(Error::NotFound { .. })
+    ));
     cleanup(&remote, &up).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn an_upload_goes_on_over_a_new_connection() {
+    let (remote, _dir) = session().await;
+    let dir = scratch(&remote, "again").await;
+    let file = dir.join(&name("again.bin"));
+    let big: Vec<u8> = (0..150_000_000_u32)
+        .map(|i| i.wrapping_mul(2_246_822_519).to_le_bytes()[2])
+        .collect();
+    let mut writer = remote.open_writer(&file, 0).await.unwrap();
+    writer.keep_unfinished();
+    let mut sent = 0;
+    while writer.confirmed() < 32 << 20 {
+        writer
+            .write(Bytes::copy_from_slice(&big[sent..sent + (1 << 20)]))
+            .await
+            .unwrap();
+        sent += 1 << 20;
+    }
+    let confirmed = writer.confirmed();
+    drop(writer);
+    drop(remote);
+
+    // As after a lost connection or a restart.
+    let (again, _dir) = session().await;
+    assert!(
+        matches!(
+            again.resume_writer(&file, confirmed + 1, false).await.err(),
+            Some(Error::Unsupported(_))
+        ),
+        "only where the parts end"
+    );
+    let mut writer = again.resume_writer(&file, confirmed, false).await.unwrap();
+    let offset = usize::try_from(confirmed).unwrap();
+    for chunk in big[offset..].chunks(1 << 20) {
+        writer.write(Bytes::copy_from_slice(chunk)).await.unwrap();
+    }
+    assert_eq!(writer.finish().await.unwrap(), big.len() as u64);
+    assert_eq!(read_all(&again, &file, 0).await, big);
+    assert!(!in_progress(&file).await);
+    cleanup(&again, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn renaming_a_file_copied_in_parts_keeps_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = S3Options {
+        secret_key: Some(SecretString::from(SECRET)),
+        // So that 20 MB take the way of files beyond 5 GiB.
+        copy_limit: 8 << 20,
+        ..options(true, &dir.path().join("known"))
+    };
+    let remote = connect(options, &Scripted::new(&[])).await.unwrap();
+    let folder = scratch(&remote, "large-rename").await;
+    let from = folder.join(&name("from.bin"));
+    let to = folder.join(&name("to.bin"));
+    let data: Vec<u8> = (0..20_000_000_u32).map(|i| i.to_le_bytes()[0]).collect();
+    let time = UNIX_EPOCH + Duration::new(1_500_000_000, 0);
+    let mut writer = remote.open_writer(&from, 0).await.unwrap();
+    writer.keep_modified(time);
+    writer.write(Bytes::from(data.clone())).await.unwrap();
+    writer.finish().await.unwrap();
+    let blocker = folder.join(&name("blocker.bin"));
+    write(&remote, &blocker, b"x").await.unwrap();
+    assert!(matches!(
+        remote.rename(&from, &blocker).await,
+        Err(Error::AlreadyExists { .. })
+    ));
+    remote.rename(&from, &to).await.unwrap();
+    assert!(matches!(
+        remote.stat(&from).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(remote.stat(&to).await.unwrap().modified, Some(time));
+    assert_eq!(read_all(&remote, &to, 0).await, data);
+    assert!(!in_progress(&to).await);
+    cleanup(&remote, &folder).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

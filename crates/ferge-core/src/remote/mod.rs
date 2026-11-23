@@ -58,6 +58,19 @@ pub trait FileWriter: Send {
         let _ = time;
     }
 
+    /// The file's size as expected, before the first write, so that a
+    /// backend can size its parts. Others ignore it.
+    fn expect_size(&mut self, size: u64) {
+        let _ = size;
+    }
+
+    /// Leave what was written on the remote when the writer is dropped
+    /// unfinished, to go on with it later ([`Remote::resume_writer`]) or
+    /// discard it ([`Remote::discard_unfinished`]). Backends that write to a
+    /// partial file keep it anyway; those that write atomically (S3) would
+    /// otherwise throw away what they hold.
+    fn keep_unfinished(&mut self) {}
+
     /// Waits for all outstanding writes and closes the file. Returns the
     /// file's length, i.e. the start offset plus the bytes written.
     async fn finish(self: Box<Self>) -> Result<u64>;
@@ -73,7 +86,9 @@ pub trait FileWriter: Send {
 )]
 pub struct Capabilities {
     /// [`Remote::open_writer`] takes an offset beyond 0, so an interrupted
-    /// upload goes on where it stopped. Without it, it starts again.
+    /// upload goes on where it stopped. Without it, it starts again. With
+    /// [`Capabilities::atomic_writes`], a write goes on with
+    /// [`Remote::resume_writer`] where a kept writer stopped.
     pub resume_writes: bool,
     /// A file being written appears under its name only once it is
     /// complete (object stores), so a transfer writes straight to the
@@ -171,6 +186,31 @@ pub trait Remote: Send + Sync + fmt::Debug + 'static {
     async fn open_replacing_writer(&self, path: &RemotePath) -> Result<Box<dyn FileWriter>> {
         let _ = path;
         Err(Error::Unsupported("replacing a file as it is written"))
+    }
+
+    /// Goes on with the unfinished write of `path` that a writer kept
+    /// ([`FileWriter::keep_unfinished`]), keeping its first `offset` bytes;
+    /// it replaces what is there once finished if `replace`, else fails
+    /// with [`Error::AlreadyExists`] if something is there by then. Only
+    /// backends with [`Capabilities::atomic_writes`] and
+    /// [`Capabilities::resume_writes`]; [`Error::Unsupported`] if there is
+    /// nothing to go on with, and the write starts again.
+    async fn resume_writer(
+        &self,
+        path: &RemotePath,
+        offset: u64,
+        replace: bool,
+    ) -> Result<Box<dyn FileWriter>> {
+        let _ = (path, offset, replace);
+        Err(Error::Unsupported("going on with a write"))
+    }
+
+    /// Throws away the unfinished write of `path` that a writer kept, now
+    /// or as soon as the remote can be reached. Nothing for backends that
+    /// write partial files (they are deleted as files).
+    async fn discard_unfinished(&self, path: &RemotePath) -> Result<()> {
+        let _ = path;
+        Ok(())
     }
 
     /// Creates `path`, which must not exist yet, and writes `data` to it.

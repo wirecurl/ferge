@@ -354,6 +354,7 @@ impl Plan {
 
     /// Deletes the partial files of files that were not finished.
     pub(super) async fn remove_partial_files(&self, target: &dyn Remote) {
+        let atomic = target.capabilities().atomic_writes;
         for file in &self.files {
             let destination = {
                 let state = lock(&file.state);
@@ -365,6 +366,13 @@ impl Plan {
             let Some((destination, _)) = destination else {
                 continue;
             };
+            if atomic {
+                // What the target kept of an unfinished write (S3's parts).
+                if let Err(error) = target.discard_unfinished(&destination).await {
+                    tracing::warn!(path = %destination, %error, "could not discard an unfinished write");
+                }
+                continue;
+            }
             if let Some(part) = part_path(&destination)
                 && let Err(error) = target.delete_file(&part).await
                 && !matches!(error, Error::NotFound { .. })

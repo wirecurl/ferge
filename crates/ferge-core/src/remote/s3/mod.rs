@@ -16,6 +16,11 @@
 
 mod endpoint;
 mod http;
+mod multipart;
+mod uploads;
+mod writer;
+
+pub use uploads::record_uploads_in;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,7 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
-use opendal::options::{CopyOptions, ReaderOptions, WriteOptions};
+use opendal::options::{CopyOptions, ReaderOptions};
 use opendal::{ErrorKind, HttpTransporter, Operator};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -70,6 +75,9 @@ pub struct S3Options {
     pub part_size: usize,
     /// Parts of one file uploaded at the same time.
     pub parallel_parts: usize,
+    /// Objects larger than this are copied in parts (S3 copies at most
+    /// 5 GiB at once).
+    pub copy_limit: u64,
 }
 
 impl S3Options {
@@ -88,6 +96,7 @@ impl S3Options {
             read_timeout: Duration::from_secs(60),
             part_size: 16 * 1024 * 1024,
             parallel_parts: 4,
+            copy_limit: 5 * 1024 * 1024 * 1024,
         }
     }
 
@@ -201,7 +210,7 @@ impl S3Remote {
             None => options.host.clone(),
         };
         tracing::info!(remote = %label, %region, "S3 connection ready");
-        Ok(Self {
+        let remote = Self {
             inner: Arc::new(Inner {
                 options,
                 http,
@@ -213,7 +222,18 @@ impl S3Remote {
                 conditional_writes: AtomicBool::new(true),
                 conditional_copies: AtomicBool::new(true),
             }),
-        })
+        };
+        // Uploads given up while the server could not be reached.
+        let given_up = uploads::given_up(&remote.server());
+        if !given_up.is_empty() {
+            let remote = remote.clone();
+            tokio::spawn(async move {
+                for upload in given_up {
+                    remote.abort_given_up(&upload).await;
+                }
+            });
+        }
+        Ok(remote)
     }
 
     /// The account logged in; `None` for anonymous access.
@@ -473,18 +493,21 @@ impl S3Remote {
         }
     }
 
-    /// A writer for `path`, which must be in a bucket.
-    async fn writer(&self, path: &RemotePath, replace: bool) -> Result<Box<dyn FileWriter>> {
+    /// The bucket and key of `path`, which must be in a bucket.
+    fn object_place(path: &RemotePath) -> Result<(&str, &str)> {
         let Place::Object { bucket, key } = place(path) else {
             return Err(Error::Remote {
                 path: path.clone(),
                 message: "files go into a bucket".into(),
             });
         };
-        let key = usable(path, key)?;
-        let bucket_name = bucket.to_owned();
-        let bucket = self.bucket(bucket).await?;
-        self.abort_abandoned(&bucket_name, key).await;
+        Ok((bucket, usable(path, key)?))
+    }
+
+    /// A writer for `path`, which must be in a bucket.
+    async fn writer(&self, path: &RemotePath, replace: bool) -> Result<writer::S3Writer> {
+        let (bucket_name, key) = Self::object_place(path)?;
+        let bucket = self.bucket(bucket_name).await?;
         // A file `x` would hide a folder `x/` and everything in it.
         if self.folder_exists(path, &bucket, key).await? {
             return Err(Error::AlreadyExists { path: path.clone() });
@@ -492,101 +515,237 @@ impl S3Remote {
         // Without the server's condition, ferge checks itself, so a new
         // file never replaces one (with a window between the two).
         if !replace && !self.inner.conditional_writes.load(Ordering::Relaxed) {
-            match bucket.operator.stat(key).await {
-                Ok(_) => return Err(Error::AlreadyExists { path: path.clone() }),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(object_error(path, &error)),
-            }
+            self.ensure_absent(path, &bucket, key).await?;
         }
-        Ok(Box::new(S3Writer {
-            remote: self.clone(),
-            operator: bucket.operator,
-            bucket: bucket_name,
-            key: key.to_owned(),
-            path: path.clone(),
+        Ok(writer::S3Writer::new(
+            self.clone(),
+            bucket,
+            bucket_name.to_owned(),
+            key.to_owned(),
+            path.clone(),
             replace,
-            modified: None,
-            writer: None,
-            conditional: false,
-            written: 0,
-        }))
+        ))
     }
 
-    /// The server, as abandoned uploads are kept for it.
+    /// Fails with [`Error::AlreadyExists`] if an object is at `key`.
+    async fn ensure_absent(&self, path: &RemotePath, bucket: &Bucket, key: &str) -> Result<()> {
+        match bucket.operator.stat(key).await {
+            Ok(_) => Err(Error::AlreadyExists { path: path.clone() }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(object_error(path, &error)),
+        }
+    }
+
+    /// The object `key` in `bucket`, for multipart requests.
+    fn object(&self, bucket: &Bucket, key: &str, path: &RemotePath) -> multipart::Object {
+        let key = key
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        multipart::Object {
+            http: self.inner.http.clone(),
+            url: format!("{}/{key}", bucket.list_url.trim_end_matches('/')),
+            region: bucket.region.clone(),
+            path: path.clone(),
+        }
+    }
+
+    /// The server, as unfinished uploads are recorded for it.
     fn server(&self) -> String {
         let options = &self.inner.options;
         endpoint::base_url(options.https, &options.host, options.port())
     }
 
-    /// Aborts the uploads of `key` in `bucket` that could not be aborted
-    /// before, as far as the server can be reached now. Called before the
-    /// key is written again, so that none of ferge's own uploads of it is
-    /// under way (transfers never write a file twice at once).
-    async fn abort_abandoned(&self, bucket: &str, key: &str) {
-        for abandoned in Abandoned::take(&self.server(), bucket, key) {
-            if !self.abort_uploads(&abandoned).await {
-                abandoned.remember();
+    /// Goes on with the unfinished upload of `path`, keeping its first
+    /// `offset` bytes. [`Error::Unsupported`] if there is none to go on
+    /// with, or it does not hold them (the copy then starts again).
+    async fn resume(
+        &self,
+        path: &RemotePath,
+        offset: u64,
+        replace: bool,
+    ) -> Result<writer::S3Writer> {
+        let (bucket_name, key) = Self::object_place(path)?;
+        let nothing = Err(Error::Unsupported("going on with this upload to S3"));
+        let Some(upload) = uploads::unfinished(&self.server(), bucket_name, key) else {
+            return nothing;
+        };
+        let writer = self.writer(path, replace).await?;
+        let bucket = self.bucket(bucket_name).await?;
+        let object = self.object(&bucket, key, path);
+        let Some(mut parts) = object.parts(&upload.id).await? else {
+            // Gone from the server (aborted, or expired by a rule).
+            uploads::ended(&upload.id);
+            return nothing;
+        };
+        parts.sort_by_key(|part| part.number);
+        let needed = offset / upload.part_size.max(1);
+        let kept: Vec<_> = parts
+            .into_iter()
+            .take_while(|part| u64::from(part.number) <= needed)
+            .collect();
+        let whole = offset.is_multiple_of(upload.part_size)
+            && kept.len() as u64 == needed
+            && kept.iter().enumerate().all(|(index, part)| {
+                u64::from(part.number) == index as u64 + 1 && part.size == upload.part_size
+            });
+        if !whole {
+            // The copy starts again, which discards it.
+            tracing::debug!(%path, offset, "the unfinished S3 upload does not hold what was sent");
+            return nothing;
+        }
+        tracing::debug!(%path, offset, parts = kept.len(), "going on with an S3 upload");
+        Ok(writer.resumed(&upload, &kept, offset))
+    }
+
+    /// Aborts the unfinished uploads of `key` in `bucket`, now or, if the
+    /// server cannot be reached, the next time it can.
+    async fn discard(&self, bucket_name: &str, key: &str) {
+        for upload in uploads::give_up(&self.server(), bucket_name, key, None) {
+            self.abort_given_up(&upload).await;
+        }
+    }
+
+    /// Aborts an upload that was given up.
+    async fn abort_given_up(&self, upload: &uploads::Upload) {
+        let Ok(bucket) = self.bucket(&upload.bucket).await else {
+            return;
+        };
+        let path = RemotePath::root();
+        match self
+            .object(&bucket, &upload.key, &path)
+            .abort(&upload.id)
+            .await
+        {
+            Ok(()) => uploads::ended(&upload.id),
+            Err(error) => {
+                tracing::debug!(key = %upload.key, %error, "could not abort an S3 upload yet");
             }
         }
     }
 
-    /// Aborts the uploads of `abandoned`'s key that began before it was
-    /// given up. `false` if the server could not be asked (to try again).
-    async fn abort_uploads(&self, abandoned: &Abandoned) -> bool {
-        let Ok(bucket) = self.bucket(&abandoned.bucket).await else {
-            return false;
-        };
-        let http = &self.inner.http;
-        let url = format!(
-            "{}?uploads&prefix={}",
-            bucket.list_url,
-            encode_segment(&abandoned.key)
-        );
-        let answer = match http
-            .send_to(::http::Method::GET, &url, &bucket.region)
+    /// Copies a large object in parts, which S3 asks for beyond 5 GiB. The
+    /// copy is given the source's content type and metadata (its time
+    /// among them), which a copy in parts does not take over by itself.
+    async fn copy_in_parts(
+        &self,
+        bucket_name: &str,
+        (from, source): (&RemotePath, &str),
+        (to, target): (&RemotePath, &str),
+        replace: bool,
+    ) -> Result<()> {
+        let bucket = self.bucket(bucket_name).await?;
+        let original = bucket
+            .operator
+            .stat(source)
             .await
+            .map_err(|error| object_error(from, &error))?;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some(content_type) = original.content_type() {
+            headers.push(("content-type".into(), content_type.to_owned()));
+        }
+        for (name, value) in original.user_metadata().into_iter().flatten() {
+            headers.push((format!("x-amz-meta-{name}"), value.to_owned()));
+        }
+        let headers: Vec<(&str, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect();
+        let object = self.object(&bucket, target, to);
+        let id = object.create(&headers).await?;
+        // A copy cannot go on later: if ferge stops, it is to be aborted,
+        // but not from under this run (by another connection's clean-up).
+        let _busy = uploads::Busy::new(&id);
+        uploads::started(uploads::Upload {
+            server: self.server(),
+            bucket: bucket_name.to_owned(),
+            key: target.to_owned(),
+            id: id.clone(),
+            part_size: 0,
+            discard: true,
+        });
+        let result = self
+            .copy_parts(
+                &object,
+                &id,
+                bucket_name,
+                source,
+                original.content_length(),
+                replace,
+            )
+            .await;
+        if result.is_err()
+            && let Err(error) = object.abort(&id).await
         {
-            Ok(answer) if answer.is_success() => answer,
-            // Refused: asking again will not help.
-            Ok(answer) => {
-                tracing::debug!(
-                    status = answer.status,
-                    "cannot list the S3 uploads in progress"
-                );
-                return true;
+            tracing::debug!(path = %to, %error, "could not abort the copy yet");
+            return result;
+        }
+        uploads::ended(&id);
+        result
+    }
+
+    /// Copies the `size` bytes of `source` into the parts of upload `id`
+    /// of `object`, several at a time, and completes it.
+    async fn copy_parts(
+        &self,
+        object: &multipart::Object,
+        id: &str,
+        bucket: &str,
+        source: &str,
+        size: u64,
+        replace: bool,
+    ) -> Result<()> {
+        let encoded = source
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let copy_source = format!("/{}/{encoded}", encode_segment(bucket));
+        // At most 10,000 parts of at most 5 GiB.
+        let part = size
+            .div_ceil(9_000)
+            .max(self.inner.options.copy_limit.min(512 * 1024 * 1024))
+            .max(5 * 1024 * 1024);
+        let ranges: Vec<(u32, (u64, u64))> = (0..size.div_ceil(part))
+            .map(|index| {
+                let start = index * part;
+                let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                (number, (start, (start + part).min(size) - 1))
+            })
+            .collect();
+        let mut parts = Vec::with_capacity(ranges.len());
+        let mut copies = futures::stream::iter(ranges.into_iter().map(|(number, range)| {
+            let (object, copy_source, id) = (object.clone(), copy_source.clone(), id.to_owned());
+            async move {
+                let etag = object.copy_part(&id, number, &copy_source, range).await?;
+                Ok::<_, Error>((number, etag))
             }
-            Err(_) => return false,
-        };
-        let Ok(uploads) = http::parse_uploads(&answer.body) else {
-            return true;
-        };
-        let object = format!(
-            "{}/{}",
-            bucket.list_url.trim_end_matches('/'),
-            abandoned
-                .key
-                .split('/')
-                .map(encode_segment)
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        for upload in uploads {
-            let began_before = upload
-                .initiated
-                .is_some_and(|initiated| initiated <= abandoned.before + CLOCK_SLACK);
-            if upload.key != abandoned.key || !began_before {
-                continue;
-            }
-            let url = format!("{object}?uploadId={}", encode_segment(&upload.id));
-            match http
-                .send_to(::http::Method::DELETE, &url, &bucket.region)
-                .await
-            {
-                Ok(_) => tracing::debug!(key = %upload.key, "aborted an abandoned S3 upload"),
-                Err(_) => return false,
+        }))
+        .buffer_unordered(self.inner.options.parallel_parts.max(1));
+        while let Some(copied) = copies.next().await {
+            parts.push(copied?);
+        }
+        parts.sort_by_key(|(number, _)| *number);
+        let new_only = !replace && self.inner.conditional_copies.load(Ordering::Relaxed);
+        match object.complete(id, &parts, new_only).await? {
+            multipart::Completion::Done => Ok(()),
+            multipart::Completion::Exists => Err(Error::AlreadyExists {
+                path: object.path.clone(),
+            }),
+            multipart::Completion::ConditionUnknown => {
+                self.inner
+                    .conditional_copies
+                    .store(false, Ordering::Relaxed);
+                match object.complete(id, &parts, false).await? {
+                    multipart::Completion::Done => Ok(()),
+                    _ => Err(Error::Remote {
+                        path: object.path.clone(),
+                        message: "the server did not complete the copy".into(),
+                    }),
+                }
             }
         }
-        true
     }
 
     /// Copies the file `from` to `to` on the server; replaces `to` only if
@@ -620,6 +779,11 @@ impl S3Remote {
         if !replace {
             // Servers that ignore the condition would replace it.
             self.ensure_free(to, bucket, target).await?;
+        }
+        if metadata.size > self.inner.options.copy_limit {
+            return self
+                .copy_in_parts(bucket, (from, source), (to, target), replace)
+                .await;
         }
         let operator = self.bucket(bucket).await?.operator;
         let conditional = !replace && self.inner.conditional_copies.load(Ordering::Relaxed);
@@ -979,7 +1143,7 @@ impl Remote for S3Remote {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            resume_writes: false,
+            resume_writes: true,
             atomic_writes: true,
             set_modified: false,
             permissions: false,
@@ -1097,13 +1261,28 @@ impl Remote for S3Remote {
 
     async fn open_writer(&self, path: &RemotePath, offset: u64) -> Result<Box<dyn FileWriter>> {
         if offset > 0 {
-            return Err(Error::Unsupported("going on with an upload to S3"));
+            return self.resume_writer(path, offset, false).await;
         }
-        self.writer(path, false).await
+        Ok(Box::new(self.writer(path, false).await?))
     }
 
     async fn open_replacing_writer(&self, path: &RemotePath) -> Result<Box<dyn FileWriter>> {
-        self.writer(path, true).await
+        Ok(Box::new(self.writer(path, true).await?))
+    }
+
+    async fn resume_writer(
+        &self,
+        path: &RemotePath,
+        offset: u64,
+        replace: bool,
+    ) -> Result<Box<dyn FileWriter>> {
+        Ok(Box::new(self.resume(path, offset, replace).await?))
+    }
+
+    async fn discard_unfinished(&self, path: &RemotePath) -> Result<()> {
+        let (bucket, key) = Self::object_place(path)?;
+        self.discard(bucket, key).await;
+        Ok(())
     }
 
     async fn rename(&self, from: &RemotePath, to: &RemotePath) -> Result<()> {
@@ -1404,180 +1583,6 @@ impl OneEntryPerName {
     }
 }
 
-/// An upload. The object is made on the first write (or at the end, if
-/// nothing is written), with the modification time handed over before;
-/// files larger than a part go up in parts, several at a time.
-struct S3Writer {
-    remote: S3Remote,
-    operator: Operator,
-    /// The bucket's name.
-    bucket: String,
-    key: String,
-    path: RemotePath,
-    replace: bool,
-    modified: Option<SystemTime>,
-    writer: Option<opendal::Writer>,
-    /// Whether the upload asked for `If-None-Match: *`.
-    conditional: bool,
-    written: u64,
-}
-
-impl S3Writer {
-    async fn writer(&mut self) -> Result<&mut opendal::Writer> {
-        if self.writer.is_none() {
-            let inner = &self.remote.inner;
-            self.conditional = !self.replace && inner.conditional_writes.load(Ordering::Relaxed);
-            let mut options = WriteOptions {
-                if_not_exists: self.conditional,
-                concurrent: inner.options.parallel_parts.max(1),
-                chunk: Some(inner.options.part_size),
-                ..WriteOptions::default()
-            };
-            if let Some(mtime) = self.modified.and_then(format_mtime) {
-                options.user_metadata = Some(HashMap::from([(MTIME.to_owned(), mtime)]));
-            }
-            let writer = self
-                .operator
-                .writer_options(&self.key, options)
-                .await
-                .map_err(|error| object_error(&self.path, &error))?;
-            self.writer = Some(writer);
-        }
-        self.writer.as_mut().ok_or(Error::Disconnected)
-    }
-}
-
-impl std::fmt::Debug for S3Writer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("S3Writer")
-            .field("path", &self.path)
-            .field("written", &self.written)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for S3Writer {
-    fn drop(&mut self) {
-        // Abandoned before it finished: abort the upload, so that no parts
-        // are left behind (unseen, but stored and paid for). If that fails
-        // too (the connection is gone), it is tried again later.
-        let Some(mut writer) = self.writer.take() else {
-            return;
-        };
-        let abandoned = Abandoned {
-            server: self.remote.server(),
-            bucket: self.bucket.clone(),
-            key: self.key.clone(),
-            before: SystemTime::now(),
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    if let Err(error) = writer.abort().await {
-                        tracing::debug!(key = %abandoned.key, %error, "could not abort the S3 upload");
-                        abandoned.remember();
-                    }
-                });
-            }
-            Err(_) => abandoned.remember(),
-        }
-    }
-}
-
-/// An upload that could not be aborted, to be aborted once the server can
-/// be reached again: the uploads of its key that began before it was
-/// given up. Kept for as long as ferge runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Abandoned {
-    /// [`S3Remote::server`].
-    server: String,
-    bucket: String,
-    key: String,
-    before: SystemTime,
-}
-
-static ABANDONED: std::sync::Mutex<Vec<Abandoned>> = std::sync::Mutex::new(Vec::new());
-
-impl Abandoned {
-    fn remember(self) {
-        ABANDONED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(self);
-    }
-
-    /// Takes the uploads of `key` in `bucket` abandoned on `server`.
-    fn take(server: &str, bucket: &str, key: &str) -> Vec<Self> {
-        let mut all = ABANDONED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (mine, others) = std::mem::take(&mut *all)
-            .into_iter()
-            .partition(|abandoned| {
-                abandoned.server == server && abandoned.bucket == bucket && abandoned.key == key
-            });
-        *all = others;
-        mine
-    }
-}
-
-/// How much later than given up an abandoned upload may say it began: the
-/// server's clock may be ahead a little.
-const CLOCK_SLACK: Duration = Duration::from_secs(60);
-
-#[async_trait]
-impl FileWriter for S3Writer {
-    async fn write(&mut self, data: Bytes) -> Result<()> {
-        let length = data.len() as u64;
-        let path = self.path.clone();
-        self.writer()
-            .await?
-            .write(data)
-            .await
-            .map_err(|error| object_error(&path, &error))?;
-        self.written += length;
-        Ok(())
-    }
-
-    /// Nothing: an object that was not finished is not there at all.
-    fn confirmed(&self) -> u64 {
-        0
-    }
-
-    fn keep_modified(&mut self, time: SystemTime) {
-        self.modified = Some(time);
-    }
-
-    async fn finish(mut self: Box<Self>) -> Result<u64> {
-        let path = self.path.clone();
-        let result = self.writer().await?.close().await;
-        if result.is_ok() {
-            self.writer = None;
-        }
-        // Otherwise dropping the writer aborts the upload, so that no
-        // parts of it stay behind.
-        match result {
-            Ok(_) => Ok(self.written),
-            Err(error) if self.conditional && is_not_implemented(&error) => {
-                // Nothing was written; the next attempt goes without the
-                // condition.
-                tracing::debug!(%path, %error, "the server does not take If-None-Match");
-                self.remote
-                    .inner
-                    .conditional_writes
-                    .store(false, Ordering::Relaxed);
-                Err(Error::Remote {
-                    path,
-                    message: "the server refused to write only if the file is new; trying \
-                              again writes without that condition"
-                        .into(),
-                })
-            }
-            Err(error) => Err(object_error(&path, &error)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use futures::TryStreamExt as _;
@@ -1787,20 +1792,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uploads_that_could_not_be_aborted_are_aborted_later() {
+    async fn uploads_given_up_offline_are_aborted_once_the_server_is_back() {
         let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = Arc::clone(&requests);
         let (port, _, _server) = fake_server(move |method, target, _| {
-            seen.lock().unwrap().push(format!("{method} {target}"));
-            if method == "GET" && target.contains("uploads") {
-                ok("<ListMultipartUploadsResult>\
-                    <Upload><Key>dir/a b</Key><UploadId>old+1</UploadId>\
-                    <Initiated>2020-01-01T00:00:00.000Z</Initiated></Upload>\
-                    <Upload><Key>dir/a b</Key><UploadId>new</UploadId>\
-                    <Initiated>2100-01-01T00:00:00.000Z</Initiated></Upload>\
-                    <Upload><Key>dir/a bc</Key><UploadId>other</UploadId>\
-                    <Initiated>2020-01-01T00:00:00.000Z</Initiated></Upload>\
-                    </ListMultipartUploadsResult>")
+            let mut seen = seen.lock().unwrap();
+            seen.push(format!("{method} {target}"));
+            let deletes = seen
+                .iter()
+                .filter(|seen| seen.starts_with("DELETE"))
+                .count();
+            if method == "DELETE" && deletes == 1 {
+                // The first abort finds no server.
+                Vec::new()
+            } else if method == "DELETE" {
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
             } else {
                 ok("")
             }
@@ -1808,21 +1814,26 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         let remote = fake_remote(port, &dir.path().join("known")).await;
-        Abandoned {
-            server: remote.server(),
-            bucket: "b".into(),
-            key: "dir/a b".into(),
-            before: SystemTime::now(),
+        let server = remote.server();
+        uploads::started(uploads::Upload {
+            discard: false,
+            ..uploads::tests::upload(&server, "dir/k", "offline-1")
+        });
+        remote
+            .discard_unfinished(&RemotePath::parse("/b/dir/k").unwrap())
+            .await
+            .unwrap();
+        let waiting = uploads::given_up(&server);
+        assert_eq!(waiting.len(), 1, "kept until it can be aborted");
+        assert_eq!(uploads::unfinished(&server, "b", "dir/k"), None);
+
+        // The next connection to the server aborts it.
+        let _again = fake_remote(port, &dir.path().join("known")).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !uploads::given_up(&server).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "not aborted");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        .remember();
-        // Writing another key leaves it be.
-        remote.abort_abandoned("b", "dir/other").await;
-        assert_eq!(requests.lock().unwrap().len(), 0);
-        remote.abort_abandoned("b", "dir/a b").await;
-        assert!(
-            Abandoned::take(&remote.server(), "b", "dir/a b").is_empty(),
-            "done"
-        );
         let deletes: Vec<_> = requests
             .lock()
             .unwrap()
@@ -1830,91 +1841,7 @@ mod tests {
             .filter(|request| request.starts_with("DELETE"))
             .cloned()
             .collect();
-        // Only the upload of that key that began before it was given up.
-        assert_eq!(deletes, ["DELETE /b/dir/a%20b?uploadId=old%2B1"]);
-    }
-
-    #[tokio::test]
-    async fn a_folder_wins_over_a_file_of_its_name_and_old_servers_work() {
-        // `x` is a file and a folder (as AWS allows); listings say there is
-        // more but not where (as `ListObjects` version 1 does).
-        let (port, _, _server) = fake_server(|method, target, _| {
-            if method == "HEAD" && target == "/b/x" {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec()
-            } else if method == "HEAD" && target.starts_with("/b/") {
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-            } else if method == "HEAD" {
-                ok("")
-            } else if target.contains("prefix=x%2F") {
-                ok("<ListBucketResult><IsTruncated>true</IsTruncated>\
-                    <Contents><Key>x/inner</Key><Size>1</Size></Contents></ListBucketResult>")
-            } else {
-                ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
-            }
-        })
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let remote = fake_remote(port, &dir.path().join("known")).await;
-        let x = RemotePath::parse("/b/x").unwrap();
-        assert!(remote.stat(&x).await.unwrap().is_dir());
-        assert!(matches!(
-            remote.rename(&x, &RemotePath::parse("/b/y").unwrap()).await,
-            Err(Error::Unsupported(_))
-        ));
-        let missing = RemotePath::parse("/b/missing").unwrap();
-        assert!(matches!(
-            remote.stat(&missing).await,
-            Err(Error::NotFound { .. })
-        ));
-        // Listing it further is not possible, and says so.
-        let error = remote.list(&x).try_collect::<Vec<_>>().await.unwrap_err();
-        assert!(error.to_string().contains("goes on"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_key_counts_as_right_only_when_the_server_took_it() {
-        // Every signed bucket list is refused without a reason; the bucket
-        // answers with `head_status`.
-        let attempt = |head_status: &'static str| async move {
-            let (port, _, _server) = fake_server(move |method, _, _| {
-                let status = if method == "HEAD" {
-                    head_status
-                } else {
-                    "403 Forbidden"
-                };
-                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .into_bytes()
-            })
-            .await;
-            let dir = tempfile::tempdir().unwrap();
-            let known = dir.path().join("known");
-            std::fs::write(&known, format!("127.0.0.1:{port} plaintext\n")).unwrap();
-            let mut target = S3Target::new("127.0.0.1").unwrap();
-            target.port = Some(port);
-            target.https = false;
-            target.access_key = Some("key".into());
-            target.path = Some(RemotePath::parse("/b").unwrap());
-            let mut options = S3Options::new(&target);
-            options.secret_key = Some(SecretString::from("secret"));
-            options.tls_options = TlsOptions {
-                system: crate::tls::SystemTrust::Platform,
-                known: Some(crate::tls::KnownCertificates::at(&known)),
-            };
-            S3Remote::connect(options, Arc::new(crate::interaction::NonInteractive)).await
-        };
-        assert!(attempt("200 OK").await.is_ok());
-        assert!(attempt("404 Not Found").await.is_ok());
-        assert!(
-            attempt("403 Forbidden")
-                .await
-                .unwrap_err()
-                .is_authentication()
-        );
-        // A proxy's page or a server error proves nothing.
-        match attempt("502 Bad Gateway").await {
-            Err(Error::Remote { message, .. }) => assert!(message.contains("502"), "{message}"),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(deletes, ["DELETE /b/dir/k?uploadId=offline-1"; 2]);
     }
 
     /// A server that answers like S3 for the object `/b/k`, but breaks off

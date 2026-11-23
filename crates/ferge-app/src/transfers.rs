@@ -82,6 +82,10 @@ impl Transfers {
         let mut options = QueueOptions::new(DEFAULT_PARALLEL_FILES);
         if !ephemeral {
             let state = crate::logging::state_dir();
+            if let Some(dir) = &state {
+                // Unfinished S3 uploads, to go on with or abort after a restart.
+                ferge_core::remote::s3::record_uploads_in(dir.join("s3-uploads"));
+            }
             options.trace_dir = state.as_ref().map(|dir| dir.join("transfers"));
             options.direct.records = state.map(|dir| dir.join("jobs"));
         }

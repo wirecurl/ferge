@@ -65,6 +65,9 @@ pub(super) async fn copy_files(transfer: &Arc<Transfer>, shared: &Arc<Shared>, p
                 let outcome = copy_file(&transfer, index, file).await;
                 trace_outcome(&transfer, index, file, &outcome, started);
                 finish_file(&transfer, file, outcome);
+                if lock(&file.state).status == FileStatus::Failed {
+                    discard_unfinished(&transfer, file).await;
+                }
                 let (status, resume_at) = {
                     let state = lock(&file.state);
                     (state.status, state.resume_at)
@@ -76,6 +79,26 @@ pub(super) async fn copy_files(transfer: &Arc<Transfer>, shared: &Arc<Shared>, p
             }
         })
         .await;
+}
+
+/// Throws away what the target kept of an unfinished write of `file`
+/// (S3's parts) once the file failed: nothing goes on with it.
+async fn discard_unfinished(transfer: &Transfer, file: &PlannedFile) {
+    let target = transfer.target();
+    let capabilities = target.capabilities();
+    if !capabilities.atomic_writes || !capabilities.resume_writes {
+        return;
+    }
+    let destination = {
+        let mut state = lock(&file.state);
+        state.resume_at = None;
+        state.destination.clone()
+    };
+    if let Some((destination, _)) = destination
+        && let Err(error) = target.discard_unfinished(&destination).await
+    {
+        tracing::debug!(path = %destination, %error, "could not discard an unfinished write");
+    }
 }
 
 /// Marks a file that is still pending as failed with `message`, without
@@ -195,20 +218,37 @@ async fn copy_file(transfer: &Transfer, index: usize, file: &PlannedFile) -> Res
     };
     let capabilities = target.capabilities();
     let method = if capabilities.atomic_writes {
-        // The file appears only once it is complete: no partial file, and
-        // nothing to resume, so the copy starts at the beginning.
-        resume_offset(transfer, index, file, None).await;
-        let sink = Sink::Destination {
+        // The file appears only once it is complete: no partial file. The
+        // target may keep what an interrupted write sent (S3's parts), to
+        // go on with.
+        let resumable = (unchanged && capabilities.resume_writes)
+            .then_some(Resumable::Unfinished { size: current.size });
+        let offset = resume_offset(transfer, index, file, resumable).await;
+        let sink = |offset| Sink::Destination {
             path: &destination,
             replace,
+            offset,
         };
-        let length = relay(transfer, index, file, sink, &current).await?;
+        let length = match relay(transfer, index, file, sink(offset), &current).await {
+            // Nothing (or not enough) left to go on with: start again.
+            Err(Error::Unsupported(what)) if offset > 0 => {
+                transfer
+                    .trace
+                    .event("file.restart", json!({ "i": index, "why": what }));
+                let offset = resume_offset(transfer, index, file, None).await;
+                relay(transfer, index, file, sink(offset), &current).await?
+            }
+            written => written?,
+        };
         settle_length(transfer, file, length);
         "relay"
     } else {
         let part = part_path(&destination)
             .ok_or_else(|| Error::InvalidPath(destination.as_str().into()))?;
-        let resumable = (unchanged && capabilities.resume_writes).then_some((&part, current.size));
+        let resumable = (unchanged && capabilities.resume_writes).then_some(Resumable::Part {
+            path: &part,
+            size: current.size,
+        });
         let offset = resume_offset(transfer, index, file, resumable).await;
         let (length, method) =
             match write_part(transfer, index, file, &part, offset, &current).await {
@@ -251,28 +291,41 @@ fn settle_length(transfer: &Transfer, file: &PlannedFile, length: u64) {
     state.resume_at = Some(length);
 }
 
-/// Where the copy of `file` starts: where it stopped, if `resumable` gives
-/// the partial file and the source's size (the source is unchanged and the
-/// target can go on writing) and the partial file still holds what was
-/// confirmed; else at the start.
+/// What a copy could go on with: the source is unchanged and the target
+/// can go on writing.
+#[derive(Clone, Copy)]
+enum Resumable<'a> {
+    /// The partial file `path`, of a source of `size` bytes.
+    Part { path: &'a RemotePath, size: u64 },
+    /// What the target kept of an unfinished write (it checks itself),
+    /// of a source of `size` bytes.
+    Unfinished { size: u64 },
+}
+
+/// Where the copy of `file` starts: where it stopped, if it is
+/// `resumable` and the partial file still holds what was confirmed; else
+/// at the start.
 async fn resume_offset(
     transfer: &Transfer,
     index: usize,
     file: &PlannedFile,
-    resumable: Option<(&RemotePath, u64)>,
+    resumable: Option<Resumable<'_>>,
 ) -> u64 {
     // Continue only a regular file: never write through a symlink planted
     // there.
     let resume_at = lock(&file.state).resume_at;
     let offset = match (resume_at, resumable) {
-        (Some(at), Some((part, size))) if at > 0 => match transfer.target().lstat(part).await {
-            Ok(metadata)
-                if metadata.kind == EntryKind::File && metadata.size >= at && at <= size =>
-            {
-                at
+        (Some(at), Some(Resumable::Part { path, size })) if at > 0 => {
+            match transfer.target().lstat(path).await {
+                Ok(metadata)
+                    if metadata.kind == EntryKind::File && metadata.size >= at && at <= size =>
+                {
+                    at
+                }
+                _ => 0,
             }
-            _ => 0,
-        },
+        }
+        (Some(at), Some(Resumable::Unfinished { size })) if at > 0 && at <= size => at,
         _ => 0,
     };
     {
@@ -363,8 +416,13 @@ enum Sink<'a> {
     /// The partial file, from `offset`; it is renamed once complete.
     Part { path: &'a RemotePath, offset: u64 },
     /// The destination itself, on a target that writes atomically;
-    /// `replace` an existing file there.
-    Destination { path: &'a RemotePath, replace: bool },
+    /// `replace` an existing file there. From `offset`, going on with what
+    /// the target kept of an earlier writer.
+    Destination {
+        path: &'a RemotePath,
+        replace: bool,
+        offset: u64,
+    },
 }
 
 /// Reads the source and writes it to `sink` through this computer.
@@ -379,24 +437,35 @@ async fn relay(
 ) -> Result<u64> {
     let size = source.size;
     let target = transfer.target();
-    let offset = match sink {
-        Sink::Part { offset, .. } => offset,
-        Sink::Destination { .. } => 0,
-    };
+    let (Sink::Part { offset, .. } | Sink::Destination { offset, .. }) = sink;
+    let keeps = target.capabilities().resume_writes;
     let mut reader = transfer.source().read_from(&file.source, offset).await?;
     let mut writer = match sink {
         Sink::Part { path, offset } => open_partial_file(target.as_ref(), path, offset).await?,
         Sink::Destination {
             path,
-            replace: true,
-        } => target.open_replacing_writer(path).await?,
-        Sink::Destination {
-            path,
-            replace: false,
-        } => target.open_writer(path, 0).await?,
+            replace,
+            offset,
+        } if offset > 0 => target.resume_writer(path, offset, replace).await?,
+        Sink::Destination { path, replace, .. } => {
+            // Whatever an earlier attempt kept is of no use now.
+            if keeps && let Err(error) = target.discard_unfinished(path).await {
+                tracing::debug!(%path, %error, "could not discard an unfinished write");
+            }
+            if replace {
+                target.open_replacing_writer(path).await?
+            } else {
+                target.open_writer(path, 0).await?
+            }
+        }
     };
     if let Some(modified) = source.modified {
         writer.keep_modified(modified);
+    }
+    writer.expect_size(size);
+    if keeps {
+        // Kept if the copy stops (paused, connection lost), to go on with.
+        writer.keep_unfinished();
     }
     let most = size
         .saturating_add(size / 2)
@@ -410,10 +479,17 @@ async fn relay(
             // Nothing of it is worth resuming. A target that writes
             // atomically keeps nothing of an abandoned writer.
             drop(writer);
-            if let Sink::Part { path, .. } = sink
-                && let Err(error) = target.delete_file(path).await
-            {
-                tracing::debug!(%path, %error, "could not remove the partial file");
+            match sink {
+                Sink::Part { path, .. } => {
+                    if let Err(error) = target.delete_file(path).await {
+                        tracing::debug!(%path, %error, "could not remove the partial file");
+                    }
+                }
+                Sink::Destination { path, .. } => {
+                    if let Err(error) = target.discard_unfinished(path).await {
+                        tracing::debug!(%path, %error, "could not discard the unfinished write");
+                    }
+                }
             }
             lock(&file.state).resume_at = None;
             return Err(Error::Remote {
@@ -424,7 +500,7 @@ async fn relay(
         writer.write(chunk).await?;
         lock(&file.state).counted += len;
         transfer.progress.add_bytes(i128::from(len));
-        if let Sink::Part { .. } = sink {
+        if matches!(sink, Sink::Part { .. }) || keeps {
             let confirmed = writer.confirmed();
             lock(&file.state).resume_at = Some(confirmed);
             transfer.journal.progressed(index, confirmed);

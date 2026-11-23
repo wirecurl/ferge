@@ -13,6 +13,7 @@ use crate::interaction::{Account, Interaction};
 use crate::remote::Remote;
 use crate::remote::ftp::{FtpOptions, FtpRemote};
 use crate::remote::local::LocalRemote;
+use crate::remote::s3::{S3Options, S3Remote};
 use crate::remote::sftp::{SftpRemote, SshConfigSource};
 
 /// What a connection needs besides its destination.
@@ -22,7 +23,8 @@ pub struct ConnectOptions {
     pub ssh_config: Option<PathBuf>,
     /// A private key to try before the configured ones.
     pub identity_file: Option<PathBuf>,
-    /// A password to use without asking (Quick Connect).
+    /// A password (for S3 the secret key) to use without asking (Quick
+    /// Connect).
     pub password: Option<SecretString>,
 }
 
@@ -72,6 +74,16 @@ pub async fn connect(
             Ok(Connection {
                 account: Some(ftp.account()),
                 remote: Arc::new(ftp),
+                sftp: None,
+            })
+        }
+        Destination::S3(target) => {
+            let mut s3_options = S3Options::new(target);
+            s3_options.secret_key.clone_from(&options.password);
+            let s3 = S3Remote::connect(s3_options, interaction).await?;
+            Ok(Connection {
+                account: s3.account(),
+                remote: Arc::new(s3),
                 sftp: None,
             })
         }

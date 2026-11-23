@@ -202,7 +202,7 @@ async fn copy_file(transfer: &Transfer, index: usize, file: &PlannedFile) -> Res
             path: &destination,
             replace,
         };
-        let length = relay(transfer, index, file, sink, current.size).await?;
+        let length = relay(transfer, index, file, sink, &current).await?;
         settle_length(transfer, file, length);
         "relay"
     } else {
@@ -211,7 +211,7 @@ async fn copy_file(transfer: &Transfer, index: usize, file: &PlannedFile) -> Res
         let resumable = (unchanged && capabilities.resume_writes).then_some((&part, current.size));
         let offset = resume_offset(transfer, index, file, resumable).await;
         let (length, method) =
-            match write_part(transfer, index, file, &part, offset, current.size).await {
+            match write_part(transfer, index, file, &part, offset, &current).await {
                 // The target said it could go on writing, but will not
                 // (ProFTPD unless configured to): start again.
                 Err(Error::Unsupported(what)) if offset > 0 => {
@@ -219,7 +219,7 @@ async fn copy_file(transfer: &Transfer, index: usize, file: &PlannedFile) -> Res
                         .trace
                         .event("file.restart", json!({ "i": index, "why": what }));
                     let offset = resume_offset(transfer, index, file, None).await;
-                    write_part(transfer, index, file, &part, offset, current.size).await?
+                    write_part(transfer, index, file, &part, offset, &current).await?
                 }
                 written => written?,
             };
@@ -300,7 +300,7 @@ async fn write_part(
     file: &PlannedFile,
     part: &RemotePath,
     offset: u64,
-    size: u64,
+    metadata: &Metadata,
 ) -> Result<(u64, &'static str)> {
     let source = transfer.source();
     let on_server = if transfer.route() == Some(Route::Server) {
@@ -333,7 +333,7 @@ async fn write_part(
                             index,
                             file,
                             Sink::Part { path: part, offset },
-                            size,
+                            metadata,
                         )
                         .await?,
                         "relay",
@@ -348,7 +348,7 @@ async fn write_part(
                 index,
                 file,
                 Sink::Part { path: part, offset },
-                size,
+                metadata,
             )
             .await?,
             "relay",
@@ -368,15 +368,16 @@ enum Sink<'a> {
 }
 
 /// Reads the source and writes it to `sink` through this computer.
-/// Returns the length written. `size` is the source's size as last seen:
-/// the file may grow while it is read (a log, say), but not without end.
+/// Returns the length written. `source` is the source as last seen: the
+/// file may grow while it is read (a log, say), but not without end.
 async fn relay(
     transfer: &Transfer,
     index: usize,
     file: &PlannedFile,
     sink: Sink<'_>,
-    size: u64,
+    source: &Metadata,
 ) -> Result<u64> {
+    let size = source.size;
     let target = transfer.target();
     let offset = match sink {
         Sink::Part { offset, .. } => offset,
@@ -394,6 +395,9 @@ async fn relay(
             replace: false,
         } => target.open_writer(path, 0).await?,
     };
+    if let Some(modified) = source.modified {
+        writer.keep_modified(modified);
+    }
     let most = size
         .saturating_add(size / 2)
         .saturating_add(GROWTH_ALLOWANCE);

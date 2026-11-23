@@ -35,10 +35,11 @@ enum Kind {
 }
 
 impl Kind {
-    const CHOICES: [(Self, &'static str); 4] = [
+    const CHOICES: [(Self, &'static str); 5] = [
         (Self::Server(Protocol::Sftp), "SFTP"),
         (Self::Server(Protocol::Ftp), "FTP"),
         (Self::Server(Protocol::Ftps), "FTPS"),
+        (Self::Server(Protocol::S3), "S3"),
         (Self::Local, "Local"),
     ];
 }
@@ -51,6 +52,8 @@ pub(crate) struct BookmarkEditor {
     port: Entity<InputState>,
     user: Entity<InputState>,
     path: Entity<InputState>,
+    /// S3 only.
+    region: Entity<InputState>,
     key: Entity<InputState>,
     folder: Option<FolderId>,
     /// Every folder with its full path, for the folder menu.
@@ -78,32 +81,8 @@ impl BookmarkEditor {
                     .default_value(value)
             })
         };
-        let shown =
-            |path: &Option<RemotePath>| path.as_ref().map(ToString::to_string).unwrap_or_default();
-        let port_text = |port: Option<u16>| port.map(|port| port.to_string()).unwrap_or_default();
-        let (kind, host, port, user, path) = match &draft.destination {
-            Destination::Sftp(target) => (
-                Kind::Server(Protocol::Sftp),
-                target.host.clone(),
-                port_text(target.port),
-                target.user.clone().unwrap_or_default(),
-                shown(&target.path),
-            ),
-            Destination::Ftp(target) => (
-                Kind::Server(Protocol::of(&draft.destination).unwrap_or(Protocol::Ftp)),
-                target.host.clone(),
-                port_text(target.port),
-                target.user.clone().unwrap_or_default(),
-                shown(&target.path),
-            ),
-            Destination::Local { path } => (
-                Kind::Local,
-                String::new(),
-                String::new(),
-                String::new(),
-                shown(path),
-            ),
-        };
+        let kind = Protocol::of(&draft.destination).map_or(Kind::Local, Kind::Server);
+        let [host, port, user, path, region] = server_form::fields(&draft.destination);
         let hints = match kind {
             Kind::Server(protocol) => protocol,
             Kind::Local => Protocol::Sftp,
@@ -112,7 +91,8 @@ impl BookmarkEditor {
         let host = field(hints.host_hint(), host, window, cx);
         let port = field(hints.port_hint(), port, window, cx);
         let user = field(hints.user_hint(), user, window, cx);
-        let path = field("Login or home directory", path, window, cx);
+        let path = field(path_hint(kind), path, window, cx);
+        let region = field("Found out if empty", region, window, cx);
         let key = field(
             "From ssh_config and the SSH agent",
             draft
@@ -123,7 +103,7 @@ impl BookmarkEditor {
             window,
             cx,
         );
-        let submits = [&name, &host, &port, &user, &path, &key]
+        let submits = [&name, &host, &port, &user, &path, &region, &key]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
@@ -154,6 +134,7 @@ impl BookmarkEditor {
             port,
             user,
             path,
+            region,
             key,
             folder: draft.folder,
             folders,
@@ -174,6 +155,9 @@ impl BookmarkEditor {
                 input.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
             }
         }
+        self.path.update(cx, |input, cx| {
+            input.set_placeholder(path_hint(kind), window, cx);
+        });
     }
 
     pub(crate) fn cancel(cx: &mut Context<Self>) {
@@ -193,28 +177,36 @@ impl BookmarkEditor {
     fn draft(&self, cx: &Context<Self>) -> Result<BookmarkDraft, String> {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         let path = text(&self.path);
-        let path = if path.is_empty() {
-            None
-        } else {
-            Some(
-                RemotePath::parse(&path)
-                    .map_err(|_| "The directory must be an absolute path like /srv/www.")?,
-            )
-        };
         let (destination, identity_file) = match self.kind {
-            Kind::Local => (Destination::Local { path }, None),
+            Kind::Local => {
+                let path = if path.is_empty() {
+                    None
+                } else {
+                    Some(
+                        RemotePath::parse(&path)
+                            .map_err(|_| "The directory must be an absolute path like /srv/www.")?,
+                    )
+                };
+                (Destination::Local { path }, None)
+            }
             Kind::Server(protocol) => {
                 let host = text(&self.host);
                 if host.is_empty() {
                     return Err("Enter the server's host name or address.".into());
                 }
-                let shown = path.as_ref().map(ToString::to_string).unwrap_or_default();
+                let region = match protocol {
+                    Protocol::S3 => text(&self.region),
+                    _ => String::new(),
+                };
                 let destination = server_form::destination(
                     protocol,
-                    &host,
-                    &text(&self.port),
-                    &text(&self.user),
-                    &shown,
+                    server_form::Fields {
+                        server: &host,
+                        port: &text(&self.port),
+                        user: &text(&self.user),
+                        path: &path,
+                        region: &region,
+                    },
                 )?;
                 let key = text(&self.key);
                 let key =
@@ -232,6 +224,7 @@ impl BookmarkEditor {
             name = match &destination {
                 Destination::Sftp(target) => target.host.clone(),
                 Destination::Ftp(target) => target.host.clone(),
+                Destination::S3(target) => target.bucket().unwrap_or(&target.host).to_owned(),
                 Destination::Local { path } => path
                     .as_ref()
                     .and_then(|path| path.file_name().map(str::to_owned))
@@ -306,6 +299,53 @@ impl BookmarkEditor {
                 menu
             })
     }
+    /// The fields of a server favorite; they follow the protocol.
+    fn render_server_fields(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let muted = cx.theme().muted_foreground;
+        let label = |text: &'static str| div().text_small().text_color(muted).child(text);
+        let field = |text: &'static str, input: &Entity<InputState>| {
+            v_flex()
+                .flex_1()
+                .gap_1()
+                .child(label(text))
+                .child(Input::new(input))
+        };
+        let kind = self.kind;
+        let protocol = match kind {
+            Kind::Server(protocol) => protocol,
+            Kind::Local => Protocol::Sftp,
+        };
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(field(protocol.host_label(), &self.host))
+                    .child(div().w(style::em(6.5)).child(field("Port", &self.port))),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(field(protocol.user_label(), &self.user))
+                    .when(kind == Kind::Server(Protocol::S3), |this| {
+                        this.child(div().w(style::em(10.)).child(field("Region", &self.region)))
+                    }),
+            )
+            .when(kind == Kind::Server(Protocol::Sftp), |this| {
+                this.child(
+                    v_flex().gap_1().child(label("Private key")).child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.key)))
+                            .child(Button::new("browse-key").label("Browse…").on_click(
+                                cx.listener(|_, _: &ClickEvent, window, cx| {
+                                    Self::browse_key(window, cx);
+                                }),
+                            )),
+                    ),
+                )
+            })
+    }
 }
 
 impl Render for BookmarkEditor {
@@ -322,29 +362,7 @@ impl Render for BookmarkEditor {
                 .child(Input::new(input))
         };
         let kind = self.kind;
-        let server_fields = v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(field("Host", &self.host))
-                    .child(div().w(style::em(6.5)).child(field("Port", &self.port))),
-            )
-            .child(field("User", &self.user))
-            .when(kind == Kind::Server(Protocol::Sftp), |this| {
-                this.child(
-                    v_flex().gap_1().child(label("Private key")).child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.key)))
-                            .child(Button::new("browse-key").label("Browse…").on_click(
-                                cx.listener(|_, _: &ClickEvent, window, cx| {
-                                    Self::browse_key(window, cx);
-                                }),
-                            )),
-                    ),
-                )
-            });
+        let server_fields = self.render_server_fields(cx);
         v_flex()
             .gap_3()
             .child(div().text_title().child(if self.id.is_some() {
@@ -370,7 +388,13 @@ impl Render for BookmarkEditor {
             ))
             .child(field("Name", &self.name))
             .when(kind != Kind::Local, |this| this.child(server_fields))
-            .child(field("Directory", &self.path))
+            .child(field(
+                match kind {
+                    Kind::Server(Protocol::S3) => "Bucket and folder",
+                    _ => "Directory",
+                },
+                &self.path,
+            ))
             .child(
                 v_flex()
                     .gap_1()
@@ -398,6 +422,14 @@ impl Render for BookmarkEditor {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
                     ),
             )
+    }
+}
+
+/// The hint in the directory field.
+fn path_hint(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Server(Protocol::S3) => Protocol::S3.path_hint(),
+        _ => "Login or home directory",
     }
 }
 

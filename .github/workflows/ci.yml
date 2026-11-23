@@ -97,7 +97,7 @@ jobs:
       - name: Tests
         timeout-minutes: 5
         run: cargo test --workspace --locked --profile ci
-      - name: Start the SFTP and FTP test servers
+      - name: Start the SFTP, FTP and S3 test servers
         run: ./testserver/up.sh
       - name: SFTP integration tests
         timeout-minutes: 5
@@ -105,6 +105,9 @@ jobs:
       - name: FTP integration tests
         timeout-minutes: 5
         run: cargo test --workspace --test ftp --locked --profile ci -- --ignored
+      - name: S3 integration tests
+        timeout-minutes: 5
+        run: cargo test --workspace --test s3 --locked --profile ci -- --ignored
       - name: Direct transfer integration tests
         timeout-minutes: 15
         run: cargo test --workspace --test direct --locked --profile ci -- --ignored

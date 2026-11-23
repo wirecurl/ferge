@@ -1,12 +1,13 @@
 //! The [`Remote`] abstraction and its backends.
 //!
-//! A remote is anything that looks like a file system: the local disk, an SFTP
-//! server, later FTP, S3 or WebDAV. Every operation is asynchronous and runs on
+//! A remote is anything that looks like a file system: the local disk, an SFTP,
+//! FTP or S3 server, later WebDAV. Every operation is asynchronous and runs on
 //! the tokio runtime; nothing here may block the caller's thread.
 
 pub mod ftp;
 pub mod local;
 pub mod offline;
+pub mod s3;
 pub mod server;
 pub mod sftp;
 pub(crate) mod shell;
@@ -48,6 +49,14 @@ pub trait FileWriter: Send {
     /// gaps. Resuming at this offset is always safe, even if the writer was
     /// dropped in the middle of a write.
     fn confirmed(&self) -> u64;
+
+    /// The modification time to keep with the file, for backends that can
+    /// record it only as the file is written (S3 keeps it in the object's
+    /// metadata). Called before the first write; the others ignore it and
+    /// are given the time with [`Remote::set_modified`] afterwards.
+    fn keep_modified(&mut self, time: SystemTime) {
+        let _ = time;
+    }
 
     /// Waits for all outstanding writes and closes the file. Returns the
     /// file's length, i.e. the start offset plus the bytes written.

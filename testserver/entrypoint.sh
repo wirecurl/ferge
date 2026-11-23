@@ -4,7 +4,36 @@
 # vsftpd with explicit TLS on port 21, implicit TLS on port 990 and none on
 # port 2100, and ProFTPD (which knows MLSD) with explicit TLS on port 2101.
 # vsftpd takes the lower half of the passive ports, ProFTPD the upper.
+# With FERGE_SERVICE=s3, two MinIO servers: HTTPS on port 9000 with the
+# fixtures (region eu-central-1), plain HTTP on port 9001 with an empty
+# bucket (the default region).
 set -eu
+
+if [ "${FERGE_SERVICE:-ssh}" = s3 ]; then
+    s3=/var/lib/ferge-s3
+    install -d "$s3/certs" "$s3/no-certs" "$s3/tls" "$s3/plain"
+    # A new self-signed certificate for every container, kept when it
+    # restarts, since up.sh saved it for the tests.
+    if [ ! -f "$s3/certs/public.crt" ]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj /CN=ferge-test -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
+            -keyout "$s3/certs/private.key" -out "$s3/certs/public.crt" 2>/dev/null
+        chmod 0600 "$s3/certs/private.key"
+    fi
+    export MINIO_ROOT_USER=ferge MINIO_ROOT_PASSWORD=ferge-secret MINIO_BROWSER=off
+    MINIO_SITE_REGION=eu-central-1 \
+        minio server --quiet --address :9000 --certs-dir "$s3/certs" "$s3/tls" &
+    minio server --quiet --address :9001 --certs-dir "$s3/no-certs" "$s3/plain" &
+    if [ ! -f "$s3/.fixtures-complete" ]; then
+        python3 /usr/local/bin/load_s3.py https://127.0.0.1:9000 eu-central-1 ferge ferge-secret
+        python3 /usr/local/bin/load_s3.py http://127.0.0.1:9001 us-east-1 ferge ferge-secret \
+            --empty-only
+        touch "$s3/.fixtures-complete"
+    fi
+    touch /run/ferge-fixtures-ready
+    wait
+    exit 1
+fi
 
 ssh-keygen -A >/dev/null
 

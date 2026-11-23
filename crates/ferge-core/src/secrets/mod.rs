@@ -58,7 +58,8 @@ pub type Result<T, E = SecretError> = std::result::Result<T, E>;
 /// What a secret unlocks.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SecretId {
-    /// The password of `user` on a server.
+    /// The password of `user` on a server; for S3 the secret key of the
+    /// access key `user` at the endpoint.
     Password {
         protocol: Protocol,
         user: String,
@@ -92,6 +93,12 @@ impl SecretId {
                 host,
                 port,
             } => format!("ftp-password:{user}@{host}:{port}"),
+            Self::Password {
+                protocol: Protocol::S3,
+                user,
+                host,
+                port,
+            } => format!("s3-secret:{user}@{host}:{port}"),
             Self::KeyPassphrase(path) => format!("passphrase:{}", path.display()),
             Self::SudoPassword { user, host, port } => format!("sudo:{user}@{host}:{port}"),
         }
@@ -106,6 +113,12 @@ impl SecretId {
                 host,
                 port,
             } => format!("ferge: password for {user}@{host}:{port}"),
+            Self::Password {
+                protocol: Protocol::S3,
+                user,
+                host,
+                port,
+            } => format!("ferge: S3 secret key for {user}@{host}:{port}"),
             Self::Password {
                 protocol,
                 user,
@@ -202,6 +215,14 @@ mod tests {
         assert_eq!(
             password(Protocol::Ftp).label(),
             "ferge: FTP password for me@example.org:21"
+        );
+        assert_eq!(
+            password(Protocol::S3).account(),
+            "s3-secret:me@example.org:21"
+        );
+        assert_eq!(
+            password(Protocol::S3).label(),
+            "ferge: S3 secret key for me@example.org:21"
         );
     }
 }

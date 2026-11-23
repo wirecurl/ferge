@@ -1,9 +1,11 @@
 //! The fields that describe a server, as Quick Connect and the favorite
-//! editor have them: a protocol, the server, port, user and folder. The
-//! server field also takes whole addresses (`user@host:port`, `sftp://…`,
-//! `ftp://…`); an address with a scheme picks the protocol itself.
+//! editor have them: a protocol, the server, port, user and folder, and for
+//! S3 the region. The server field also takes whole addresses
+//! (`user@host:port`, `sftp://…`, `ftp://…`, `s3://…`); an address with a
+//! scheme picks the protocol itself. For S3 it takes an endpoint URL too
+//! (`https://…`, `http://…` for plain HTTP).
 
-use ferge_core::{Destination, FtpTarget, FtpTls, RemotePath, SftpTarget};
+use ferge_core::{Destination, FtpTarget, FtpTls, RemotePath, S3Target, SftpTarget};
 
 /// The protocols to choose from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,13 +15,16 @@ pub(crate) enum Protocol {
     Ftp,
     /// FTP with implicit TLS.
     Ftps,
+    /// S3 and compatible object stores.
+    S3,
 }
 
 impl Protocol {
-    pub(crate) const CHOICES: [(Self, &'static str); 3] = [
+    pub(crate) const CHOICES: [(Self, &'static str); 4] = [
         (Self::Sftp, "SFTP"),
         (Self::Ftp, "FTP"),
         (Self::Ftps, "FTPS"),
+        (Self::S3, "S3"),
     ];
 
     /// The protocol of `destination`; `None` for this computer.
@@ -31,6 +36,14 @@ impl Protocol {
                 FtpTls::Explicit => Self::Ftp,
                 FtpTls::Implicit => Self::Ftps,
             }),
+            Destination::S3(_) => Some(Self::S3),
+        }
+    }
+
+    pub(crate) fn host_label(self) -> &'static str {
+        match self {
+            Self::S3 => "Endpoint",
+            _ => "Server",
         }
     }
 
@@ -38,6 +51,7 @@ impl Protocol {
         match self {
             Self::Sftp => "example.org, an address or an ssh_config alias",
             Self::Ftp | Self::Ftps => "example.org or an address",
+            Self::S3 => "s3.eu-central-1.amazonaws.com or a URL",
         }
     }
 
@@ -46,6 +60,14 @@ impl Protocol {
             Self::Sftp => "22",
             Self::Ftp => "21",
             Self::Ftps => "990",
+            Self::S3 => "443",
+        }
+    }
+
+    pub(crate) fn user_label(self) -> &'static str {
+        match self {
+            Self::S3 => "Access key",
+            _ => "User",
         }
     }
 
@@ -53,6 +75,29 @@ impl Protocol {
         match self {
             Self::Sftp => "From ssh_config, or your login name",
             Self::Ftp | Self::Ftps => "anonymous if empty",
+            Self::S3 => "anonymous if empty (public buckets)",
+        }
+    }
+
+    /// The secret that goes with the user: a password, a secret key.
+    pub(crate) fn secret_label(self) -> &'static str {
+        match self {
+            Self::S3 => "Secret key",
+            _ => "Password",
+        }
+    }
+
+    pub(crate) fn path_label(self) -> &'static str {
+        match self {
+            Self::S3 => "Bucket and folder",
+            _ => "Initial folder",
+        }
+    }
+
+    pub(crate) fn path_hint(self) -> &'static str {
+        match self {
+            Self::S3 => "photos/2024, or empty for all buckets",
+            _ => "The login folder",
         }
     }
 
@@ -62,6 +107,7 @@ impl Protocol {
             Self::Sftp => "Files over SSH, with your keys and ssh_config.",
             Self::Ftp => "Encrypted with TLS; ferge asks before going without.",
             Self::Ftps => "FTP over TLS from the start, usually on port 990.",
+            Self::S3 => "Amazon S3 and compatible stores: R2, B2, MinIO.",
         }
     }
 }
@@ -72,59 +118,88 @@ struct Parts {
     port: Option<u16>,
     user: Option<String>,
     path: Option<RemotePath>,
+    /// S3 only.
+    region: Option<String>,
+    https: bool,
+}
+
+/// What the fields of a server form hold, trimmed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Fields<'a> {
+    pub(crate) server: &'a str,
+    pub(crate) port: &'a str,
+    pub(crate) user: &'a str,
+    pub(crate) path: &'a str,
+    /// S3 only.
+    pub(crate) region: &'a str,
+}
+
+/// The fields that show `destination`: `(server, port, user, path,
+/// region)`. Plain HTTP for S3 shows as an `http://` endpoint.
+pub(crate) fn fields(destination: &Destination) -> [String; 5] {
+    let port = |port: Option<u16>| port.map(|port| port.to_string()).unwrap_or_default();
+    let path =
+        |path: &Option<RemotePath>| path.as_ref().map(ToString::to_string).unwrap_or_default();
+    match destination {
+        Destination::Sftp(target) => [
+            target.host.clone(),
+            port(target.port),
+            target.user.clone().unwrap_or_default(),
+            path(&target.path),
+            String::new(),
+        ],
+        Destination::Ftp(target) => [
+            target.host.clone(),
+            port(target.port),
+            target.user.clone().unwrap_or_default(),
+            path(&target.path),
+            String::new(),
+        ],
+        Destination::S3(target) => [
+            if target.https {
+                target.host.clone()
+            } else {
+                format!("http://{}", target.host)
+            },
+            port(target.port),
+            target.access_key.clone().unwrap_or_default(),
+            path(&target.path),
+            target.region.clone().unwrap_or_default(),
+        ],
+        Destination::Local { path: local } => [
+            String::new(),
+            String::new(),
+            String::new(),
+            path(local),
+            String::new(),
+        ],
+    }
 }
 
 /// The server the fields describe. The other fields fill in what `server`
 /// leaves out and must agree with what it says.
-pub(crate) fn destination(
-    protocol: Protocol,
-    server: &str,
-    port: &str,
-    user: &str,
-    path: &str,
-) -> Result<Destination, String> {
+pub(crate) fn destination(protocol: Protocol, fields: Fields<'_>) -> Result<Destination, String> {
+    let Fields {
+        server,
+        port,
+        user,
+        path,
+        region,
+    } = fields;
     if server.is_empty() {
         return Err("Enter a server to connect to.".into());
     }
     let invalid = || format!("“{server}” is not a valid server name.");
-    let named_scheme = server.contains("://");
-    let (protocol, mut parts) = match Destination::parse(server) {
-        Ok(Destination::Ftp(target)) => (
-            Protocol::of(&Destination::Ftp(target.clone())).unwrap_or(protocol),
-            Parts {
-                host: target.host,
-                port: target.port,
-                user: target.user,
-                path: target.path,
-            },
-        ),
-        Ok(Destination::Sftp(target)) => (
-            if named_scheme {
-                Protocol::Sftp
-            } else {
-                protocol
-            },
-            Parts {
-                host: target.host,
-                port: target.port,
-                user: target.user,
-                path: target.path,
-            },
-        ),
-        // `Destination::parse` reads `local` and absolute paths as this
-        // computer; here they can only be meant as a host name.
-        Ok(Destination::Local { .. }) => (
-            protocol,
-            Parts {
-                host: SftpTarget::new(server).map_err(|_| invalid())?.host,
-                port: None,
-                user: None,
-                path: None,
-            },
-        ),
-        Err(_) => return Err(invalid()),
+    let (protocol, mut parts) = parse_server(protocol, server).ok_or_else(invalid)?;
+    // A bucket needs no leading slash.
+    let path = match protocol {
+        Protocol::S3 if !path.is_empty() && !path.starts_with('/') => format!("/{path}"),
+        _ => path.to_owned(),
     };
-    fill_in(&mut parts, port, user, path)?;
+    fill_in(&mut parts, port, user, &path)?;
+    if protocol == Protocol::S3 {
+        fill_in_region(&mut parts, region)?;
+    }
     Ok(match protocol {
         Protocol::Sftp => {
             let mut target = SftpTarget::new(&parts.host).map_err(|_| invalid())?;
@@ -145,7 +220,101 @@ pub(crate) fn destination(
             target.path = parts.path;
             Destination::Ftp(target)
         }
+        Protocol::S3 => {
+            let mut target = S3Target::new(&parts.host).map_err(|_| invalid())?;
+            target.port = parts.port;
+            target.access_key = parts.user;
+            target.path = parts.path.filter(|path| !path.is_root());
+            target.region = parts.region;
+            target.https = parts.https;
+            Destination::S3(target)
+        }
     })
+}
+
+impl Parts {
+    fn new(
+        host: String,
+        port: Option<u16>,
+        user: Option<String>,
+        path: Option<RemotePath>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            user,
+            path,
+            region: None,
+            https: true,
+        }
+    }
+}
+
+/// What the server field says, and the protocol: the chosen one, unless
+/// an address with a scheme names another. `None` if it is no server.
+fn parse_server(protocol: Protocol, server: &str) -> Option<(Protocol, Parts)> {
+    // An endpoint URL, as S3 services give them.
+    let endpoint = match protocol {
+        Protocol::S3 => strip_scheme(server, "https")
+            .map(|rest| format!("s3://{rest}"))
+            .or_else(|| strip_scheme(server, "http").map(|rest| format!("s3+http://{rest}"))),
+        _ => None,
+    };
+    Some(
+        match Destination::parse(endpoint.as_deref().unwrap_or(server)).ok()? {
+            Destination::S3(target) => (
+                Protocol::S3,
+                Parts {
+                    region: target.region,
+                    https: target.https,
+                    ..Parts::new(target.host, target.port, target.access_key, target.path)
+                },
+            ),
+            Destination::Ftp(target) => (
+                Protocol::of(&Destination::Ftp(target.clone())).unwrap_or(protocol),
+                Parts::new(target.host, target.port, target.user, target.path),
+            ),
+            Destination::Sftp(target) => (
+                if server.contains("://") {
+                    Protocol::Sftp
+                } else {
+                    protocol
+                },
+                Parts::new(target.host, target.port, target.user, target.path),
+            ),
+            // `Destination::parse` reads `local` and absolute paths as this
+            // computer; here they can only be meant as a host name.
+            Destination::Local { .. } => (
+                protocol,
+                Parts::new(SftpTarget::new(server).ok()?.host, None, None, None),
+            ),
+        },
+    )
+}
+
+/// Fills in the region field, which must agree with the address.
+fn fill_in_region(parts: &mut Parts, region: &str) -> Result<(), String> {
+    if region.is_empty() {
+        return Ok(());
+    }
+    if !S3Target::is_region(region) {
+        return Err(format!("“{region}” is not a valid region."));
+    }
+    match &parts.region {
+        Some(given) if given != region => Err(format!(
+            "The address says region “{given}”, the region field “{region}”."
+        )),
+        _ => {
+            parts.region = Some(region.to_owned());
+            Ok(())
+        }
+    }
+}
+
+/// What follows `scheme://` in `text`, the scheme in any case.
+fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
+    let (given, rest) = text.split_once("://")?;
+    given.eq_ignore_ascii_case(scheme).then_some(rest)
 }
 
 /// Fills in what the server field left out from the other fields, which
@@ -226,12 +395,29 @@ mod tests {
                 target.user.clone(),
                 target.path.as_ref().map(ToString::to_string),
             ),
+            Destination::S3(target) => (
+                protocol,
+                target.host.clone(),
+                target.port,
+                target.access_key.clone(),
+                target.path.as_ref().map(ToString::to_string),
+            ),
             Destination::Local { .. } => unreachable!(),
         }
     }
 
+    fn fields<'a>(server: &'a str, port: &'a str, user: &'a str, path: &'a str) -> Fields<'a> {
+        Fields {
+            server,
+            port,
+            user,
+            path,
+            region: "",
+        }
+    }
+
     fn sftp(server: &str, port: &str, user: &str, path: &str) -> Result<Shown, String> {
-        destination(Protocol::Sftp, server, port, user, path).map(|d| parts(&d))
+        destination(Protocol::Sftp, fields(server, port, user, path)).map(|d| parts(&d))
     }
 
     fn shown(
@@ -306,12 +492,12 @@ mod tests {
             ))
         );
         assert_eq!(
-            destination(Protocol::Ftp, "sftp://host", "", "", "").map(|d| parts(&d)),
+            destination(Protocol::Ftp, fields("sftp://host", "", "", "")).map(|d| parts(&d)),
             Ok(shown(Protocol::Sftp, "host", None, None, None))
         );
         // Without a scheme, the choice counts.
         assert_eq!(
-            destination(Protocol::Ftp, "me@host:2121", "", "", "/pub").map(|d| parts(&d)),
+            destination(Protocol::Ftp, fields("me@host:2121", "", "", "/pub")).map(|d| parts(&d)),
             Ok(shown(
                 Protocol::Ftp,
                 "host",
@@ -320,6 +506,67 @@ mod tests {
                 Some("/pub")
             ))
         );
+    }
+
+    #[test]
+    fn s3_takes_endpoint_urls_buckets_and_regions() {
+        let s3 = |fields: Fields<'_>| match destination(Protocol::S3, fields) {
+            Ok(Destination::S3(target)) => Ok(target),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        };
+        let target = s3(Fields {
+            region: "eu-central-1",
+            ..fields(
+                "https://s3.eu-central-1.amazonaws.com",
+                "",
+                "AKID",
+                "photos/2024",
+            )
+        })
+        .unwrap();
+        assert!(target.https);
+        assert_eq!(target.host, "s3.eu-central-1.amazonaws.com");
+        assert_eq!(target.access_key.as_deref(), Some("AKID"));
+        assert_eq!(target.bucket(), Some("photos"));
+        assert_eq!(target.region.as_deref(), Some("eu-central-1"));
+        let plain = s3(fields("http://127.0.0.1:9000", "", "", "/")).unwrap();
+        assert!(!plain.https);
+        assert_eq!((plain.port, plain.path.clone()), (Some(9000), None));
+        assert_eq!(
+            fields_of(&Destination::S3(plain)),
+            ["http://127.0.0.1", "9000", "", "", ""]
+        );
+        // An address picks S3 whatever was chosen, and the fields agree.
+        assert_eq!(
+            destination(Protocol::Sftp, fields("s3://k@minio.local/b", "", "", ""))
+                .map(|d| parts(&d)),
+            Ok(shown(
+                Protocol::S3,
+                "minio.local",
+                None,
+                Some("k"),
+                Some("/b")
+            ))
+        );
+        assert!(
+            s3(Fields {
+                region: "eu west",
+                ..fields("minio.local", "", "", "")
+            })
+            .is_err()
+        );
+        assert!(
+            s3(Fields {
+                region: "us-east-1",
+                ..fields("s3://h/b?region=eu-west-1", "", "", "")
+            })
+            .is_err()
+        );
+    }
+
+    fn fields_of(destination: &Destination) -> [String; 5] {
+        super::fields(destination)
     }
 
     #[test]
@@ -355,9 +602,13 @@ mod tests {
             ("host", "", "a@b", ""),
             ("host", "", "", "relative"),
         ] {
-            for protocol in [Protocol::Sftp, Protocol::Ftp] {
+            for protocol in [Protocol::Sftp, Protocol::Ftp, Protocol::S3] {
+                if protocol == Protocol::S3 && path == "relative" {
+                    // A bucket, for S3.
+                    continue;
+                }
                 assert!(
-                    destination(protocol, server, port, user, path).is_err(),
+                    destination(protocol, fields(server, port, user, path)).is_err(),
                     "{server:?} {port:?} {user:?} {path:?}"
                 );
             }

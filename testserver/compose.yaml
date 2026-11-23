@@ -5,7 +5,7 @@
 # other as sshd:22 and sshd2:22. ftp serves the same fixtures over FTP:
 # vsftpd with explicit, implicit and no TLS, ProFTPD (for MLSD) with explicit
 # TLS. The passive ports are mapped one to one, since the servers announce
-# them.
+# them. s3 is MinIO over HTTPS (with the fixtures) and plain HTTP.
 name: ${FERGE_TESTSERVER_NAME:-ferge-testserver}
 
 services:
@@ -53,5 +53,24 @@ services:
       interval: 1s
       timeout: 2s
       start_period: 120s
+      retries: 3
+    restart: unless-stopped
+
+  s3:
+    build: .
+    image: ${FERGE_TESTSERVER_NAME:-ferge-testserver}:latest
+    depends_on:
+      - sshd
+    init: true
+    environment:
+      FERGE_SERVICE: s3
+    ports:
+      - "127.0.0.1:${FERGE_TEST_S3_PORT:-2900}:9000"
+      - "127.0.0.1:${FERGE_TEST_S3_PLAIN_PORT:-2901}:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/ferge-fixtures-ready && nc -z 127.0.0.1 9000 && nc -z 127.0.0.1 9001"]
+      interval: 1s
+      timeout: 2s
+      start_period: 180s
       retries: 3
     restart: unless-stopped

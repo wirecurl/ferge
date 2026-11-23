@@ -4,7 +4,7 @@ PLAN.md is the binding source for technology, architecture and performance budge
 
 ## Layout
 
-- `crates/ferge-core` – UI-independent core: remote backends (`local`, `sftp`, `ftp`), `tls`
+- `crates/ferge-core` – UI-independent core: remote backends (`local`, `sftp`, `ftp`, `s3` through OpenDAL), `tls`
   (certificate checks and the questions about them), listings, `transfer` (queue,
   pause/resume, conflicts), `library` (SQLite: favorites, folders, history), `secrets`
   (keyring / encrypted file), `settings` (TOML file, edited in place, watched), `desktop`
@@ -32,14 +32,14 @@ cargo deny check                 # licenses, advisories, sources (cargo install 
 ```
 
 The compiler is pinned in `rust-toolchain.toml`; CI (`.github/workflows/ci.yml`) runs all of
-the above plus the SFTP integration tests. Actions in workflows are pinned to commit SHAs.
+the above plus the integration tests against the test servers. Actions in workflows are pinned to commit SHAs.
 
 ## Test server
 
 ```sh
-./testserver/up.sh               # OpenSSH on 127.0.0.1:2222 and :2223, vsftpd and ProFTPD (see below), waits until ready
+./testserver/up.sh               # OpenSSH on 127.0.0.1:2222 and :2223, vsftpd, ProFTPD and MinIO (see below), waits until ready
 ./testserver/down.sh             # stop and remove (fixtures are regenerated on next start)
-cargo test --workspace -- --include-ignored   # includes SFTP, FTP and direct-transfer tests
+cargo test --workspace -- --include-ignored   # includes SFTP, FTP, S3 and direct-transfer tests
 ```
 
 Two FTP servers serve the same fixtures. vsftpd lists with `LIST`: explicit TLS (or none) on
@@ -51,6 +51,15 @@ use one self-signed certificate, new for every container (kept when it restarts)
 `FERGE_TEST_FTP_PLAIN_PORT`, `FERGE_TEST_FTP_MLSD_PORT` and `FERGE_TEST_FTP_PASV_MIN`/`_MAX`
 move them. The FTP tests that do not depend on the server run against both
 (`…::vsftpd`, `…::proftpd`).
+
+MinIO serves S3 (access key `ferge`, secret key `ferge-secret`): over HTTPS on 127.0.0.1:2900 in
+region `eu-central-1`, with bucket `ferge` holding `many/` (the same names and modification times
+as `x-amz-meta-mtime`, sizes capped at 4 KiB) and `tree/` (without its symlinks), and an empty
+bucket `ferge-empty` for writing; over plain HTTP on :2901 in the default region with only
+`ferge-empty`. Its self-signed certificate is saved to `.testserver/s3-cert.pem`.
+`FERGE_TEST_S3_PORT` and `FERGE_TEST_S3_PLAIN_PORT` move them. MinIO no longer publishes images;
+the Dockerfile takes the binary from Chainguard's, pinned by digest. `testserver/load_s3.py`
+loads the fixtures (about 20 s).
 
 The second server (`ferge-test2`, port 2223, no fixtures) exists for direct transfers between
 servers; inside the compose network the two reach each other as `sshd:22` and `sshd2:22`.
@@ -85,7 +94,8 @@ test servers (through this computer, direct push and pull, within one server); `
 measures FTP.
 
 Running the app against the test server: `cargo run -- -F .testserver/ssh_config sftp://ferge-test/home/ferge/many`,
-or over FTP `cargo run -- ftp://ferge@127.0.0.1:2121/home/ferge/many` (password `ferge`).
+or over FTP `cargo run -- ftp://ferge@127.0.0.1:2121/home/ferge/many` (password `ferge`), or S3
+`cargo run -- s3://ferge@127.0.0.1:2900/ferge/many` (secret key `ferge-secret`).
 Certificates accepted with "Trust and connect" and servers allowed without encryption are
 recorded in `known_certificates` in the data directory.
 

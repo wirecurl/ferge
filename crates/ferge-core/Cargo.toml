@@ -19,10 +19,16 @@ futures.workspace = true
 getrandom.workspace = true
 hayro.workspace = true
 hmac.workspace = true
+http.workspace = true
 image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"] }
 jiff.workspace = true
 notify.workspace = true
+opendal.workspace = true
+opendal-http-transport-reqwest.workspace = true
 quick-xml.workspace = true
+reqsign-aws-v4.workspace = true
+reqsign-core.workspace = true
+reqwest.workspace = true
 resvg.workspace = true
 keyring-core.workspace = true
 russh.workspace = true

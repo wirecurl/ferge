@@ -17,8 +17,17 @@ All notable changes to ferge are listed here. The format follows
 - Certificates the system does not trust are shown with their names, validity and fingerprint
   before ferge connects, and can be trusted once or for good; a remembered certificate that
   changes is refused. A server without encryption is used only after asking.
-- Quick Connect and the favorite editor offer SFTP, FTP and FTPS; an address typed with a
-  scheme picks the protocol itself.
+- S3 and compatible storage (AWS, Cloudflare R2, Backblaze B2, MinIO): `s3://access-key@endpoint/
+  bucket/folder`, and `s3+http://` for local servers after asking. `/` lists the buckets, folders
+  list a page at a time, and the region is found out unless given (`?region=`). Large files go up
+  in parts, several at a time, and a paused or cancelled upload is aborted on the server, so no
+  unseen parts are left to pay for. Uploads never replace an object unasked (`If-None-Match`),
+  appear only once complete, and keep the source's modification time as `x-amz-meta-mtime`, as
+  rclone does. Renaming a file copies it on the server; folders are copied instead. The secret
+  key is asked for and saved like a password.
+- Quick Connect and the favorite editor offer SFTP, FTP, FTPS and S3, with an endpoint, access
+  key, secret key, bucket and region for S3; an address typed with a scheme picks the protocol
+  itself, and an `https://` endpoint URL works for S3.
 
 ### Fixed
 

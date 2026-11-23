@@ -1,4 +1,4 @@
-//! TLS for the protocols that use it (FTPS, later S3 and WebDAV): the
+//! TLS for the protocols that use it (FTPS, S3, later WebDAV): the
 //! operating system decides which certificates it trusts, and a certificate
 //! it does not trust (self-signed, expired, for another name) is put to the
 //! user with everything needed to judge it, like an unknown host key.
@@ -260,6 +260,14 @@ impl TlsClient {
     #[cfg(test)]
     pub(crate) fn connector(&self) -> tokio_rustls::TlsConnector {
         tokio_rustls::TlsConnector::from(Arc::clone(&self.config))
+    }
+
+    /// The configuration for an HTTP/1.1 client (S3, WebDAV), with the
+    /// same trust.
+    pub(crate) fn http_config(&self) -> ClientConfig {
+        let mut config = ClientConfig::clone(&self.config);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config
     }
 
     /// A connector with the same trust but its own TLS session cache, for

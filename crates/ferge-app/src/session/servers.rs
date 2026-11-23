@@ -141,6 +141,8 @@ struct QuickConnect {
     user: Entity<InputState>,
     password: Entity<InputState>,
     path: Entity<InputState>,
+    /// S3 only.
+    region: Entity<InputState>,
     remember: bool,
     error: Option<SharedString>,
     _submits: Vec<Subscription>,
@@ -163,8 +165,9 @@ impl QuickConnect {
         let port = field(protocol.port_hint(), false, window, cx);
         let user = field(protocol.user_hint(), false, window, cx);
         let password = field("Asked for when needed", true, window, cx);
-        let path = field("The login folder", false, window, cx);
-        let submits = [&host, &port, &user, &password, &path]
+        let path = field(protocol.path_hint(), false, window, cx);
+        let region = field("Found out if empty", false, window, cx);
+        let submits = [&host, &port, &user, &password, &path, &region]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
@@ -181,6 +184,7 @@ impl QuickConnect {
             user,
             password,
             path,
+            region,
             remember: false,
             error: None,
             _submits: submits,
@@ -194,12 +198,25 @@ impl QuickConnect {
     /// The destination described by the form.
     fn destination(&self, cx: &App) -> Result<Destination, String> {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let (server, port, user, path) = (
+            text(&self.host),
+            text(&self.port),
+            text(&self.user),
+            text(&self.path),
+        );
+        let region = match self.protocol {
+            Protocol::S3 => text(&self.region),
+            _ => String::new(),
+        };
         server_form::destination(
             self.protocol,
-            &text(&self.host),
-            &text(&self.port),
-            &text(&self.user),
-            &text(&self.path),
+            server_form::Fields {
+                server: &server,
+                port: &port,
+                user: &user,
+                path: &path,
+                region: &region,
+            },
         )
     }
 
@@ -210,6 +227,7 @@ impl QuickConnect {
             (&self.host, protocol.host_hint()),
             (&self.port, protocol.port_hint()),
             (&self.user, protocol.user_hint()),
+            (&self.path, protocol.path_hint()),
         ] {
             input.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
@@ -453,16 +471,23 @@ impl Session {
             .child(
                 h_flex()
                     .gap_3()
-                    .child(field("Server", &quick.host))
+                    .child(field(quick.protocol.host_label(), &quick.host))
                     .child(div().w(em(6.)).child(field("Port", &quick.port))),
             )
             .child(
                 h_flex()
                     .gap_3()
-                    .child(field("User", &quick.user))
-                    .child(field("Password", &quick.password)),
+                    .child(field(quick.protocol.user_label(), &quick.user))
+                    .child(field(quick.protocol.secret_label(), &quick.password)),
             )
-            .child(field("Initial folder", &quick.path))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(field(quick.protocol.path_label(), &quick.path))
+                    .when(quick.protocol == Protocol::S3, |this| {
+                        this.child(div().w(em(10.)).child(field("Region", &quick.region)))
+                    }),
+            )
             .children(
                 quick
                     .error
@@ -474,7 +499,10 @@ impl Session {
                     .gap_2()
                     .child(
                         Checkbox::new("quick-remember")
-                            .label("Remember password")
+                            .label(match quick.protocol {
+                                Protocol::S3 => "Remember secret key",
+                                _ => "Remember password",
+                            })
                             .checked(quick.remember)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.servers.quick.remember = *checked;
@@ -656,7 +684,7 @@ impl Session {
         for (id, name, destination) in bookmarks {
             let icon = match destination {
                 Destination::Local { .. } => IconName::HardDrive,
-                Destination::Sftp(_) | Destination::Ftp(_) => IconName::Globe,
+                Destination::Sftp(_) | Destination::Ftp(_) | Destination::S3(_) => IconName::Globe,
             };
             rows.push(Self::render_row(
                 ElementId::Name(format!("favorite-{id:?}").into()),

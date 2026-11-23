@@ -1,4 +1,4 @@
-//! Where to connect to: the local file system or a server (SFTP, FTP),
+//! Where to connect to: the local file system or a server (SFTP, FTP, S3),
 //! optionally at a given directory.
 //!
 //! A [`Destination`] has a canonical textual form, its *address*, that is
@@ -17,6 +17,7 @@ use crate::remote::sftp::SftpOptions;
 pub enum Protocol {
     Sftp,
     Ftp,
+    S3,
 }
 
 impl Protocol {
@@ -25,15 +26,17 @@ impl Protocol {
         match self {
             Self::Sftp => "SFTP",
             Self::Ftp => "FTP",
+            Self::S3 => "S3",
         }
     }
 
     /// The port a server listens on unless told otherwise (for FTP with
-    /// implicit TLS, 990 instead).
+    /// implicit TLS 990 instead, for S3 over plain HTTP 80).
     pub fn default_port(self) -> u16 {
         match self {
             Self::Sftp => crate::remote::sftp::DEFAULT_PORT,
             Self::Ftp => 21,
+            Self::S3 => 443,
         }
     }
 }
@@ -47,6 +50,8 @@ pub enum Destination {
     Sftp(SftpTarget),
     /// An FTP server, with TLS.
     Ftp(FtpTarget),
+    /// An S3 endpoint (AWS or a compatible service).
+    S3(S3Target),
 }
 
 /// How an FTP connection is encrypted.
@@ -110,6 +115,70 @@ impl FtpTarget {
     /// `user@host:port` with the parts that are set, for labels.
     pub fn authority(&self) -> String {
         authority(self.user.as_deref(), &self.host, self.port)
+    }
+}
+
+/// An S3 endpoint and an optional start folder: `/` lists the buckets,
+/// `/bucket/prefix` is a folder in a bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct S3Target {
+    /// Host name or address of the endpoint, e.g. `s3.eu-central-1.amazonaws.com`.
+    pub host: String,
+    pub port: Option<u16>,
+    /// The access key ID; anonymous access (public buckets) if unset.
+    pub access_key: Option<String>,
+    /// Start folder, `/bucket[/prefix]`; the bucket list if unset.
+    pub path: Option<RemotePath>,
+    /// The region requests are signed for; found out if unset.
+    pub region: Option<String>,
+    /// HTTPS, or plain HTTP (`s3+http://`), which only goes after the user
+    /// agreed.
+    pub https: bool,
+}
+
+impl S3Target {
+    /// A target for the endpoint `host`, a host name or address like for
+    /// [`SftpTarget::new`], over HTTPS.
+    pub fn new(host: &str) -> Result<Self> {
+        let host = SftpTarget::new(host)?.host;
+        Ok(Self {
+            host,
+            port: None,
+            access_key: None,
+            path: None,
+            region: None,
+            https: true,
+        })
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.https { "s3" } else { "s3+http" }
+    }
+
+    /// The port to connect to.
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(if self.https { 443 } else { 80 })
+    }
+
+    /// `access-key@host:port` with the parts that are set, for labels.
+    pub fn authority(&self) -> String {
+        authority(self.access_key.as_deref(), &self.host, self.port)
+    }
+
+    /// The bucket of the start folder, if one is set.
+    pub fn bucket(&self) -> Option<&str> {
+        self.path
+            .as_ref()
+            .and_then(|path| path.as_str().split('/').find(|part| !part.is_empty()))
+    }
+
+    /// Whether `region` can be a region name (`eu-central-1`, `auto`).
+    pub fn is_region(region: &str) -> bool {
+        !region.is_empty()
+            && region.len() <= 64
+            && region
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     }
 }
 
@@ -211,6 +280,16 @@ impl Destination {
                     && target.user == served.user
                     && target.port() == served.port()
             }
+            (Self::S3(target), Some(Self::S3(served))) => {
+                target.host.eq_ignore_ascii_case(&served.host)
+                    && target.https == served.https
+                    && target.access_key == served.access_key
+                    && target.port() == served.port()
+                    && target
+                        .region
+                        .as_ref()
+                        .is_none_or(|region| served.region.as_ref() == Some(region))
+            }
             _ => false,
         }
     }
@@ -219,6 +298,8 @@ impl Destination {
     /// - `local`, or an absolute local path such as `/tmp`
     /// - `sftp://[user@]host[:port][/path]`, the path may be percent-encoded
     /// - `ftp://…` (explicit TLS) and `ftps://…` (implicit TLS), the same way
+    /// - `s3://[access-key@]endpoint[:port][/bucket[/path]][?region=…]`, and
+    ///   `s3+http://…` for plain HTTP
     /// - `[user@]host[:port]`, which includes plain `ssh_config` aliases
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
@@ -236,6 +317,12 @@ impl Destination {
                 target.user = options.user;
                 target.path = path;
                 return Ok(Self::Ftp(target));
+            }
+        }
+        for https in [true, false] {
+            let scheme = if https { "s3" } else { "s3+http" };
+            if let Some(rest) = strip_scheme(input, scheme) {
+                return parse_s3(rest, https).map(Self::S3);
             }
         }
         if input.eq_ignore_ascii_case("local") {
@@ -269,6 +356,7 @@ impl Destination {
             Self::Local { path } => path.as_ref(),
             Self::Sftp(target) => target.path.as_ref(),
             Self::Ftp(target) => target.path.as_ref(),
+            Self::S3(target) => target.path.as_ref(),
         }
     }
 
@@ -285,6 +373,10 @@ impl Destination {
                 path,
                 ..target.clone()
             }),
+            Self::S3(target) => Self::S3(S3Target {
+                path,
+                ..target.clone()
+            }),
         }
     }
 
@@ -294,6 +386,7 @@ impl Destination {
             Self::Local { .. } => "Local files".to_owned(),
             Self::Sftp(target) => target.host.clone(),
             Self::Ftp(target) => target.host.clone(),
+            Self::S3(target) => target.host.clone(),
         }
     }
 
@@ -303,6 +396,7 @@ impl Destination {
             Self::Local { .. } => None,
             Self::Sftp(_) => Some(Protocol::Sftp),
             Self::Ftp(_) => Some(Protocol::Ftp),
+            Self::S3(_) => Some(Protocol::S3),
         }
     }
 }
@@ -326,8 +420,42 @@ impl fmt::Display for Destination {
                 }
                 Ok(())
             }
+            Self::S3(target) => {
+                write!(f, "{}://{}", target.scheme(), target.authority())?;
+                if let Some(path) = &target.path {
+                    f.write_str(&percent_encode_path(path.as_str()))?;
+                }
+                if let Some(region) = &target.region {
+                    write!(f, "?region={region}")?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// Parses what follows `s3://` or `s3+http://`.
+fn parse_s3(rest: &str, https: bool) -> Result<S3Target> {
+    let (rest, query) = match rest.split_once('?') {
+        Some((rest, query)) => (rest, Some(query)),
+        None => (rest, None),
+    };
+    let (authority, path) = split_address(rest)?;
+    let options = SftpOptions::parse_destination(authority)?;
+    let mut target = S3Target::new(&options.host)?;
+    target.port = options.port;
+    target.access_key = options.user;
+    target.path = path.filter(|path| !path.is_root());
+    target.https = https;
+    for pair in query.into_iter().flat_map(|query| query.split('&')) {
+        match pair.split_once('=') {
+            Some(("region", region)) if S3Target::is_region(region) => {
+                target.region = Some(region.to_owned());
+            }
+            _ => return Err(Error::Config(format!("unknown S3 address option {pair:?}"))),
+        }
+    }
+    Ok(target)
 }
 
 /// What follows `scheme://` in `input`, the scheme in any case.
@@ -447,6 +575,9 @@ mod tests {
             "ftp://host",
             "ftp://me@host:2121/a b",
             "ftps://[::1]/",
+            "s3://AKIDEXAMPLE@s3.eu-central-1.amazonaws.com/bucket/a b",
+            "s3://host:9000/b?region=eu-west-1",
+            "s3+http://key@127.0.0.1:9000",
         ] {
             let parsed = Destination::parse(address).unwrap();
             let canonical = parsed.address();
@@ -494,6 +625,34 @@ mod tests {
     }
 
     #[test]
+    fn s3_destinations() {
+        let Ok(Destination::S3(target)) =
+            Destination::parse("S3://AKID@s3.amazonaws.com/photos/2024%20trip?region=us-west-2")
+        else {
+            panic!("not S3");
+        };
+        assert!(target.https);
+        assert_eq!(target.access_key.as_deref(), Some("AKID"));
+        assert_eq!(target.host, "s3.amazonaws.com");
+        assert_eq!(target.port(), 443);
+        assert_eq!(target.bucket(), Some("photos"));
+        assert_eq!(
+            target.path.as_ref().map(RemotePath::as_str),
+            Some("/photos/2024 trip")
+        );
+        assert_eq!(target.region.as_deref(), Some("us-west-2"));
+        let Ok(Destination::S3(plain)) = Destination::parse("s3+http://127.0.0.1:9000/") else {
+            panic!("not S3");
+        };
+        assert!(!plain.https);
+        assert_eq!(plain.port(), 9000);
+        assert_eq!(plain.access_key, None);
+        assert_eq!(plain.bucket(), None);
+        assert_eq!(plain.path, None, "the bucket list is the default");
+        assert_eq!(Destination::S3(plain).address(), "s3+http://127.0.0.1:9000");
+    }
+
+    #[test]
     fn host_names_and_addresses_pass() {
         for good in [
             "example.org",
@@ -524,6 +683,10 @@ mod tests {
             "ftp://",
             "ftp://-x/",
             "ftps://a,b/",
+            "s3://",
+            "s3://host/b?region=",
+            "s3://host/b?region=a/b",
+            "s3://host/b?acl=public",
         ] {
             assert!(Destination::parse(bad).is_err(), "{bad:?}");
         }

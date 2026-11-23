@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use ferge_core::Protocol;
 use ferge_core::interaction::{
     Account, CertificatePrompt, HostKeyDecision, HostKeyPrompt, Interaction, KeyboardPrompt,
     PlaintextPrompt, server_text,
@@ -158,8 +159,17 @@ impl Interaction for UiInteraction {
     }
 
     async fn password(&self, account: &Account, retry: bool) -> Option<SecretString> {
-        let ask = format!("Enter the password for {account}.");
-        self.saved_or_asked(account.password_id(), retry, "password", &ask)
+        let (what, ask) = match account.protocol {
+            Protocol::S3 => (
+                "secret key",
+                format!(
+                    "Enter the secret key of the access key {} at {}.",
+                    account.user, account.host
+                ),
+            ),
+            _ => ("password", format!("Enter the password for {account}.")),
+        };
+        self.saved_or_asked(account.password_id(), retry, what, &ask)
             .await
     }
 

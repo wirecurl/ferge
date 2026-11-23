@@ -1,5 +1,10 @@
-# OpenSSH, vsftpd and ProFTPD test servers for ferge's integration tests and benchmarks.
-# Start it with ./testserver/up.sh; see CLAUDE.md.
+# OpenSSH, vsftpd, ProFTPD and MinIO test servers for ferge's integration tests
+# and benchmarks. Start it with ./testserver/up.sh; see CLAUDE.md.
+
+# MinIO publishes no images any more; Chainguard builds it from the sources.
+# Its binary is static and runs on Alpine as well.
+FROM chainguard/minio@sha256:bd92a45b821c0d85772c607ed7b49693efe78b3ffffae301b5d1b0981660de22 AS minio
+
 FROM alpine:3.24
 
 # Working as root: ferge may use sudo with its password, ferge-nopasswd without
@@ -24,11 +29,14 @@ RUN apk add --no-cache openssh-server openssh-sftp-server openssh-client-default
 COPY sshd_config /etc/ssh/sshd_config
 COPY vsftpd.conf /etc/ferge-ftp/vsftpd.conf
 COPY proftpd.conf /etc/ferge-ftp/proftpd.conf
+COPY --from=minio /usr/bin/minio /usr/local/bin/minio
 COPY generate_fixtures.py /usr/local/bin/generate_fixtures.py
+COPY load_s3.py /usr/local/bin/load_s3.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/generate_fixtures.py
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/generate_fixtures.py \
+        /usr/local/bin/load_s3.py
 
-EXPOSE 22 21 990 2100 2101
+EXPOSE 22 21 990 2100 2101 9000 9001
 HEALTHCHECK --interval=1s --timeout=2s --start-period=120s --retries=3 \
     CMD test -f /run/ferge-fixtures-ready && nc -z 127.0.0.1 22
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -82,7 +82,7 @@ dirs, unicode, hidden files, symlinks incl. a dangling one). Tests that need the
 cargo build --release
 cargo run --release -p ferge-bench   # prints measurements and a budget table; exit 1 = budget missed
                                      # also reports transfer throughput (256 MiB up/down, vs. OpenSSH sftp)
-                                     # and FTP and S3 listings and throughput (vs. curl)
+                                     # and FTP and S3 listings and throughput (vs. curl), S3 also 1,000 small files
 ```
 
 The harness starts the release binary in hidden `--bench startup|interaction` modes. The app

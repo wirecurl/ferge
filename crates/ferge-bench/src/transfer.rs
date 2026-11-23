@@ -93,6 +93,75 @@ where
     })
 }
 
+/// Many small files, up and down: what costs here is the requests per
+/// file, not the bytes.
+pub(crate) const SMALL_FILES: usize = 1_000;
+
+/// Durations of copying [`SMALL_FILES`] files of 4 KiB in a folder.
+#[derive(Debug)]
+pub(crate) struct SmallFiles {
+    pub upload: Duration,
+    pub download: Duration,
+}
+
+/// Uploads a folder of [`SMALL_FILES`] small files and downloads it again.
+pub(crate) async fn small_files(
+    remote: &Arc<dyn Remote>,
+    scratch: &Path,
+) -> anyhow::Result<SmallFiles> {
+    let local: Arc<dyn Remote> = Arc::new(LocalRemote::new());
+    let folder = scratch.join("small");
+    std::fs::create_dir_all(&folder)?;
+    for index in 0..SMALL_FILES {
+        std::fs::write(folder.join(format!("file-{index:05}.txt")), [b'x'; 4096])?;
+    }
+    let local_folder = RemotePath::parse(folder.to_str().context("non-UTF-8 temp dir")?)?;
+    let remote_dir = remote.home_dir().await?.join(&EntryName::new(&format!(
+        "ferge-bench-small-{}",
+        std::process::id()
+    ))?);
+    remote.mkdir(&remote_dir).await?;
+    let (queue, _events) = TransferQueue::new(4);
+    let started = Instant::now();
+    run(
+        &queue,
+        TransferRequest {
+            source: Arc::clone(&local),
+            items: vec![local_folder],
+            target: Arc::clone(remote),
+            target_dir: remote_dir.clone(),
+        },
+    )
+    .await?;
+    let upload = started.elapsed();
+    let back = scratch.join("small-back");
+    std::fs::create_dir(&back)?;
+    let started = Instant::now();
+    run(
+        &queue,
+        TransferRequest {
+            source: Arc::clone(remote),
+            items: vec![remote_dir.join(&EntryName::new("small")?)],
+            target: local,
+            target_dir: RemotePath::parse(back.to_str().context("non-UTF-8 temp dir")?)?,
+        },
+    )
+    .await?;
+    let download = started.elapsed();
+    ensure!(
+        std::fs::read_dir(back.join("small"))?.count() == SMALL_FILES,
+        "not all small files came back"
+    );
+    let uploaded = remote_dir.join(&EntryName::new("small")?);
+    for index in 0..SMALL_FILES {
+        let name = EntryName::new(&format!("file-{index:05}.txt"))?;
+        remote.delete_file(&uploaded.join(&name)).await?;
+    }
+    let _ = remote.delete_dir(&uploaded).await;
+    let _ = remote.delete_dir(&remote_dir).await;
+    Ok(SmallFiles { upload, download })
+}
+
 async fn run(queue: &TransferQueue, request: TransferRequest) -> anyhow::Result<()> {
     let id = queue.enqueue(request, Arc::new(FixedPolicy(ConflictAction::Overwrite)));
     let state = settled(queue, id).await;

@@ -265,6 +265,20 @@ async fn measure_s3(root: &Path, runs: usize) -> anyhow::Result<()> {
     })
     .await?;
     print_throughput(&result, "curl");
+    let small = transfer::small_files(&remote, scratch).await?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "files per second need no exact count"
+    )]
+    let rate = |elapsed: Duration| transfer::SMALL_FILES as f64 / elapsed.as_secs_f64();
+    println!(
+        "  {} small files: up {} ({:.0}/s), down {} ({:.0}/s)",
+        transfer::SMALL_FILES,
+        ms(small.upload),
+        rate(small.upload),
+        ms(small.download),
+        rate(small.download)
+    );
     Ok(())
 }
 

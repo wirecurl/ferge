@@ -8,6 +8,7 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use serde_json::json;
 
+use super::listings::TargetListings;
 use super::plan::{FileStatus, Plan, PlannedFile, part_path};
 use super::route::Route;
 use super::{Conflict, ConflictAction, ConflictKind, Shared, Stop, Transfer, lock, names};
@@ -39,11 +40,17 @@ pub(super) async fn copy_files(transfer: &Arc<Transfer>, shared: &Arc<Shared>, p
         .filter(|(_, file)| lock(&file.state).status == FileStatus::Pending)
         .map(|(index, _)| index)
         .collect();
+    let listings = Arc::new(TargetListings::new(
+        plan,
+        &pending,
+        transfer.target().as_ref(),
+    ));
     futures::stream::iter(pending)
         .for_each_concurrent(FILES_PER_TRANSFER, |index| {
             let transfer = Arc::clone(transfer);
             let shared = Arc::clone(shared);
             let plan = Arc::clone(plan);
+            let listings = Arc::clone(&listings);
             async move {
                 let file = &plan.files[index];
                 // Before the slot: a file that waits for another transfer
@@ -62,7 +69,24 @@ pub(super) async fn copy_files(transfer: &Arc<Transfer>, shared: &Arc<Shared>, p
                         json!({ "i": index, "path": file.source.as_str(), "size": size }),
                     );
                 }
-                let outcome = copy_file(&transfer, index, file).await;
+                let outcome = match copy_file(&transfer, index, file, Some(&listings)).await {
+                    // Something appeared after the folder was listed: ask
+                    // about this file by itself.
+                    Err(Error::AlreadyExists { .. }) if listings.take_vouched(index) => {
+                        let written = lock(&file.state).destination.take();
+                        let outcome = copy_file(&transfer, index, file, None).await;
+                        // Written for nothing unless it goes to the same
+                        // place after all (replacing what appeared there).
+                        let chosen = lock(&file.state).destination.clone();
+                        if let Some((written, _)) = written
+                            && chosen.map(|(path, _)| path) != Some(written.clone())
+                        {
+                            remove_written(&transfer, &written).await;
+                        }
+                        outcome
+                    }
+                    outcome => outcome,
+                };
                 trace_outcome(&transfer, index, file, &outcome, started);
                 finish_file(&transfer, file, outcome);
                 if lock(&file.state).status == FileStatus::Failed {
@@ -79,6 +103,25 @@ pub(super) async fn copy_files(transfer: &Arc<Transfer>, shared: &Arc<Shared>, p
             }
         })
         .await;
+}
+
+/// Removes what was written for `destination` and is not wanted: the
+/// partial file, or what the target kept of an unfinished write.
+async fn remove_written(transfer: &Transfer, destination: &RemotePath) {
+    let target = transfer.target();
+    let result = if target.capabilities().atomic_writes {
+        target.discard_unfinished(destination).await
+    } else if let Some(part) = part_path(destination) {
+        match target.delete_file(&part).await {
+            Err(Error::NotFound { .. }) => Ok(()),
+            result => result,
+        }
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        tracing::debug!(path = %destination, %error, "could not remove what was written");
+    }
 }
 
 /// Throws away what the target kept of an unfinished write of `file`
@@ -179,12 +222,17 @@ pub(super) fn finish_file(transfer: &Transfer, file: &PlannedFile, outcome: Resu
     }
 }
 
-async fn copy_file(transfer: &Transfer, index: usize, file: &PlannedFile) -> Result<Outcome> {
+async fn copy_file(
+    transfer: &Transfer,
+    index: usize,
+    file: &PlannedFile,
+    listings: Option<&TargetListings>,
+) -> Result<Outcome> {
     let (source, target) = (transfer.source(), transfer.target());
     let (source, target) = (source.as_ref(), target.as_ref());
 
     // The source may have changed since it was planned or last attempted.
-    let current = source.stat(&file.source).await?;
+    let current = source.stat_file(&file.source).await?;
     if current.is_dir() {
         return Err(Error::Remote {
             path: file.source.clone(),
@@ -205,7 +253,7 @@ async fn copy_file(transfer: &Transfer, index: usize, file: &PlannedFile) -> Res
     let destination = lock(&file.state).destination.clone();
     let (destination, replace) = match destination {
         Some(destination) => destination,
-        None => match choose_destination(transfer, file, &current).await? {
+        None => match choose_destination(transfer, file, &current, listings, index).await? {
             Some(destination) => {
                 lock(&file.state).destination = Some(destination.clone());
                 transfer
@@ -537,9 +585,16 @@ pub(super) async fn choose_destination(
     transfer: &Transfer,
     file: &PlannedFile,
     source: &Metadata,
+    listings: Option<&TargetListings>,
+    index: usize,
 ) -> Result<Option<(RemotePath, bool)>> {
     let target = transfer.target();
     let target = target.as_ref();
+    if let Some(listings) = listings
+        && listings.is_free(target, index, &file.target).await
+    {
+        return Ok(Some((file.target.clone(), false)));
+    }
     let existing = match target.stat(&file.target).await {
         Err(Error::NotFound { .. }) => return Ok(Some((file.target.clone(), false))),
         Err(error) => return Err(error),

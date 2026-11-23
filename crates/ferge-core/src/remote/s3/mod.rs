@@ -141,7 +141,22 @@ struct Inner {
     conditional_writes: AtomicBool,
     /// The same for copies on the server (renaming).
     conditional_copies: AtomicBool,
+    /// What the last checks found at a key, so that a writer opened right
+    /// after (a transfer stats its destination, then writes) need not ask
+    /// again.
+    checked: std::sync::Mutex<HashMap<(String, String), Checked>>,
 }
+
+/// What a check found at a key.
+#[derive(Clone, Copy, Debug)]
+struct Checked {
+    at: std::time::Instant,
+    file: bool,
+    folder: bool,
+}
+
+/// How long a check counts as fresh.
+const CHECK_FRESH: Duration = Duration::from_secs(10);
 
 impl S3Remote {
     /// Connects: settles TLS (asking about an untrusted certificate, or
@@ -221,6 +236,7 @@ impl S3Remote {
                 buckets: tokio::sync::Mutex::new(HashMap::new()),
                 conditional_writes: AtomicBool::new(true),
                 conditional_copies: AtomicBool::new(true),
+                checked: std::sync::Mutex::new(HashMap::new()),
             }),
         };
         // Uploads given up while the server could not be reached.
@@ -450,13 +466,23 @@ impl S3Remote {
         key: &str,
     ) -> Result<Metadata> {
         let key = usable(path, key)?;
+        let bucket_name = bucket;
         let bucket = self.bucket(bucket).await?;
         // Both at once: a folder `x/` wins over a file `x`, as in listings.
         let (file, folder) = futures::join!(
             bucket.operator.stat(key),
             self.folder_exists(path, &bucket, key)
         );
-        if folder? {
+        let folder = folder?;
+        let found = match &file {
+            Ok(_) => Some(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        };
+        if let Some(file) = found {
+            self.remember_check(bucket_name, key, file, folder);
+        }
+        if folder {
             return Ok(directory());
         }
         match file {
@@ -508,14 +534,26 @@ impl S3Remote {
     async fn writer(&self, path: &RemotePath, replace: bool) -> Result<writer::S3Writer> {
         let (bucket_name, key) = Self::object_place(path)?;
         let bucket = self.bucket(bucket_name).await?;
+        // What was found there a moment ago (a transfer checks first).
+        let recent = self.recent_check(bucket_name, key);
         // A file `x` would hide a folder `x/` and everything in it.
-        if self.folder_exists(path, &bucket, key).await? {
+        let folder = match recent {
+            Some(checked) => checked.folder,
+            None => self.folder_exists(path, &bucket, key).await?,
+        };
+        if folder {
             return Err(Error::AlreadyExists { path: path.clone() });
         }
         // Without the server's condition, ferge checks itself, so a new
         // file never replaces one (with a window between the two).
         if !replace && !self.inner.conditional_writes.load(Ordering::Relaxed) {
-            self.ensure_absent(path, &bucket, key).await?;
+            match recent {
+                Some(Checked { file: true, .. }) => {
+                    return Err(Error::AlreadyExists { path: path.clone() });
+                }
+                Some(_) => {}
+                None => self.ensure_absent(path, &bucket, key).await?,
+            }
         }
         Ok(writer::S3Writer::new(
             self.clone(),
@@ -525,6 +563,36 @@ impl S3Remote {
             path.clone(),
             replace,
         ))
+    }
+
+    /// Notes what a check found at `key`.
+    fn remember_check(&self, bucket: &str, key: &str, file: bool, folder: bool) {
+        let mut checked = self
+            .inner
+            .checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if checked.len() > 10_000 {
+            checked.retain(|_, check| check.at.elapsed() < CHECK_FRESH);
+        }
+        checked.insert(
+            (bucket.to_owned(), key.to_owned()),
+            Checked {
+                at: std::time::Instant::now(),
+                file,
+                folder,
+            },
+        );
+    }
+
+    /// What a check found at `key` a moment ago, used up by asking.
+    fn recent_check(&self, bucket: &str, key: &str) -> Option<Checked> {
+        self.inner
+            .checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(bucket.to_owned(), key.to_owned()))
+            .filter(|check| check.at.elapsed() < CHECK_FRESH)
     }
 
     /// Fails with [`Error::AlreadyExists`] if an object is at `key`.
@@ -1195,6 +1263,16 @@ impl Remote for S3Remote {
 
     async fn lstat(&self, path: &RemotePath) -> Result<Metadata> {
         self.stat(path).await
+    }
+
+    /// The object alone, without asking for a folder of its name.
+    async fn stat_file(&self, path: &RemotePath) -> Result<Metadata> {
+        let (bucket, key) = Self::object_place(path)?;
+        let bucket = self.bucket(bucket).await?;
+        match bucket.operator.stat(key).await {
+            Ok(metadata) => Ok(file_metadata(&metadata)),
+            Err(error) => Err(object_error(path, &error)),
+        }
     }
 
     async fn read_from(&self, path: &RemotePath, offset: u64) -> Result<ByteStream> {

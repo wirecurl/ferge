@@ -668,7 +668,7 @@ async fn destination(
         modified,
         permissions: None,
     };
-    match copy::choose_destination(transfer, file, &metadata).await {
+    match copy::choose_destination(transfer, file, &metadata, None, 0).await {
         Ok(Some(destination)) => {
             lock(&file.state).destination = Some(destination.clone());
             Some(destination)

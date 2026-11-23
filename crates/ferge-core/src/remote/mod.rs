@@ -158,6 +158,14 @@ pub trait Remote: Send + Sync + fmt::Debug + 'static {
     /// Metadata of `path`, following symlinks.
     async fn stat(&self, path: &RemotePath) -> Result<Metadata>;
 
+    /// Metadata of `path`, which is expected to be a file (it was one
+    /// when a transfer was planned). Backends may leave out what only
+    /// tells folders apart (S3's question for a folder of the name); one
+    /// that is a folder by now may be reported missing.
+    async fn stat_file(&self, path: &RemotePath) -> Result<Metadata> {
+        self.stat(path).await
+    }
+
     /// Metadata of `path` itself: a symlink is reported as one.
     async fn lstat(&self, path: &RemotePath) -> Result<Metadata>;
 

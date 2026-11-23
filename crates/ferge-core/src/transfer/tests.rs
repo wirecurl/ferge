@@ -1185,3 +1185,132 @@ async fn starts_a_file_again_where_the_target_refuses_to_resume() {
     assert_eq!(reads.len(), 3, "{reads:?}");
     assert!(reads[0] == 0 && reads[1] > 0 && reads[2] == 0, "{reads:?}");
 }
+
+/// A server (to the transfer engine) on local disk that counts the
+/// questions it gets, and where another program writes `late` just after
+/// the folder was listed.
+#[derive(Debug)]
+struct Counting {
+    inner: LocalRemote,
+    stats: AtomicUsize,
+    lists: AtomicUsize,
+    late: Mutex<Option<std::path::PathBuf>>,
+}
+
+#[async_trait]
+impl Remote for Counting {
+    fn label(&self) -> &'static str {
+        "counting"
+    }
+    async fn home_dir(&self) -> crate::Result<RemotePath> {
+        self.inner.home_dir().await
+    }
+    async fn canonicalize(&self, path: &RemotePath) -> crate::Result<RemotePath> {
+        self.inner.canonicalize(path).await
+    }
+    fn list(&self, path: &RemotePath) -> ListStream {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        // Written once the listing is complete.
+        let late = self.late.lock().unwrap().take();
+        self.inner
+            .list(path)
+            .chain(futures::stream::once(async move {
+                if let Some(late) = late {
+                    write(&late, b"theirs");
+                }
+                Ok(Vec::new())
+            }))
+            .boxed()
+    }
+    async fn stat(&self, path: &RemotePath) -> crate::Result<Metadata> {
+        self.stats.fetch_add(1, Ordering::SeqCst);
+        self.inner.stat(path).await
+    }
+    async fn lstat(&self, path: &RemotePath) -> crate::Result<Metadata> {
+        self.inner.lstat(path).await
+    }
+    async fn read_from(&self, path: &RemotePath, offset: u64) -> crate::Result<ByteStream> {
+        self.inner.read_from(path, offset).await
+    }
+    async fn open_writer(
+        &self,
+        path: &RemotePath,
+        offset: u64,
+    ) -> crate::Result<Box<dyn FileWriter>> {
+        self.inner.open_writer(path, offset).await
+    }
+    async fn rename(&self, from: &RemotePath, to: &RemotePath) -> crate::Result<()> {
+        self.inner.rename(from, to).await
+    }
+    async fn rename_replace(&self, from: &RemotePath, to: &RemotePath) -> crate::Result<()> {
+        self.inner.rename_replace(from, to).await
+    }
+    async fn set_modified(&self, path: &RemotePath, time: SystemTime) -> crate::Result<()> {
+        self.inner.set_modified(path, time).await
+    }
+    async fn delete_file(&self, path: &RemotePath) -> crate::Result<()> {
+        self.inner.delete_file(path).await
+    }
+    async fn delete_dir(&self, path: &RemotePath) -> crate::Result<()> {
+        self.inner.delete_dir(path).await
+    }
+    async fn mkdir(&self, path: &RemotePath) -> crate::Result<()> {
+        self.inner.mkdir(path).await
+    }
+    async fn chmod(&self, path: &RemotePath, mode: u32) -> crate::Result<()> {
+        self.inner.chmod(path, mode).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_files_into_a_folder_take_one_listing_and_late_arrivals_are_asked_about() {
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    for index in 0..40 {
+        write(
+            &from.path().join(format!("many/f{index:02}.txt")),
+            format!("file {index}").as_bytes(),
+        );
+    }
+    let late = to.path().join("many/f07.txt");
+    let target = Arc::new(Counting {
+        inner: LocalRemote::new(),
+        stats: AtomicUsize::new(0),
+        lists: AtomicUsize::new(0),
+        late: Mutex::new(Some(late.clone())),
+    });
+    let answer = Answer::new(ConflictAction::Skip, false);
+    let (queue, _events) = TransferQueue::new(DEFAULT_PARALLEL_FILES);
+    let id = queue.enqueue(
+        TransferRequest {
+            source: local(),
+            items: vec![path(&from.path().join("many"))],
+            target: Arc::clone(&target) as Arc<dyn Remote>,
+            target_dir: path(to.path()),
+        },
+        Arc::clone(&answer) as Arc<dyn ConflictResolver>,
+    );
+    let done = settled(&queue, id).await;
+    assert_eq!(done.state, TransferState::Completed, "{:?}", done.errors);
+    assert_eq!(done.files_skipped, 1, "{done:?}");
+    assert_eq!(
+        answer.asked.load(Ordering::SeqCst),
+        1,
+        "asked about the late file"
+    );
+    assert_eq!(std::fs::read(&late).unwrap(), b"theirs", "left as it was");
+    assert_eq!(
+        std::fs::read(to.path().join("many/f08.txt")).unwrap(),
+        b"file 8"
+    );
+    assert_eq!(target.lists.load(Ordering::SeqCst), 1, "one listing");
+    // The plan's questions about folders, and the late file's.
+    let stats = target.stats.load(Ordering::SeqCst);
+    assert!(stats < 10, "{stats} questions instead of one per file");
+    let files = files_below(to.path());
+    assert_eq!(files.len(), 41, "the folder and its 40 files: {files:?}");
+    assert!(
+        !files.iter().any(|name| name.ends_with(PART_SUFFIX)),
+        "{files:?}"
+    );
+}

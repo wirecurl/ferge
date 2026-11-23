@@ -13,6 +13,7 @@ mod between;
 mod core;
 mod ftp;
 mod report;
+mod s3;
 mod stats;
 mod transfer;
 
@@ -62,6 +63,9 @@ struct Cli {
     /// Only measure listings and throughput over FTP.
     #[arg(long)]
     ftp_only: bool,
+    /// Only measure listings and throughput over S3.
+    #[arg(long)]
+    s3_only: bool,
 }
 
 fn workspace_root() -> PathBuf {
@@ -93,6 +97,10 @@ async fn run(cli: Cli) -> anyhow::Result<bool> {
         measure_ftp(&root, cli.runs).await?;
         return Ok(true);
     }
+    if cli.s3_only {
+        measure_s3(&root, cli.runs).await?;
+        return Ok(true);
+    }
     let binary = cli.app.unwrap_or_else(|| app::default_binary(&root));
     ensure!(
         binary.exists(),
@@ -119,6 +127,7 @@ async fn run(cli: Cli) -> anyhow::Result<bool> {
     measure_transfers(&ssh_config).await?;
     measure_between(&ssh_config).await?;
     measure_ftp(&root, cli.runs).await?;
+    measure_s3(&root, cli.runs).await?;
     let ui = measure_ui(&app).await?;
     let verdicts = verdicts(&startup, &core, &ui);
     println!();
@@ -225,6 +234,37 @@ async fn measure_ftp(root: &Path, runs: usize) -> anyhow::Result<()> {
         .await?;
         print_throughput(&result, "curl");
     }
+    Ok(())
+}
+
+/// The listing of `many/` and throughput over S3 (HTTPS); reported, as
+/// there is no budget for them.
+async fn measure_s3(root: &Path, runs: usize) -> anyhow::Result<()> {
+    let state = root.join(".testserver");
+    println!("S3 over HTTPS (MinIO), {runs} runs…");
+    let Some(listing_remote) = s3::connect(&state, "ferge").await? else {
+        println!("  skipped: nothing answers on port {}", s3::port());
+        return Ok(());
+    };
+    let many = RemotePath::parse("/ferge/many")?;
+    let listing = core::listing(&listing_remote, &many, runs).await?;
+    ensure!(
+        listing.entries == LARGE_DIRECTORY,
+        "expected {LARGE_DIRECTORY} entries in {many}, found {}",
+        listing.entries
+    );
+    println!("  first chunk:     {}", listing.first_chunk);
+    println!("  complete:        {}", listing.complete);
+    let Some(remote) = s3::connect(&state, "ferge-empty").await? else {
+        return Ok(());
+    };
+    let scratch = tempfile::tempdir()?;
+    let scratch = scratch.path();
+    let result = transfer::measure(&remote, scratch, |file| async move {
+        s3::curl_get(&file, transfer::SIZE, scratch).await
+    })
+    .await?;
+    print_throughput(&result, "curl");
     Ok(())
 }
 

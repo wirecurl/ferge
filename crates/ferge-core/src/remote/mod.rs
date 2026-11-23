@@ -1,7 +1,7 @@
 //! The [`Remote`] abstraction and its backends.
 //!
 //! A remote is anything that looks like a file system: the local disk, an SFTP,
-//! FTP or S3 server, later WebDAV. Every operation is asynchronous and runs on
+//! FTP, S3 or WebDAV server. Every operation is asynchronous and runs on
 //! the tokio runtime; nothing here may block the caller's thread.
 
 pub mod ftp;
@@ -11,6 +11,7 @@ pub mod s3;
 pub mod server;
 pub mod sftp;
 pub(crate) mod shell;
+pub mod webdav;
 
 use std::fmt;
 use std::time::SystemTime;

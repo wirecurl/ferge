@@ -2496,6 +2496,7 @@ dependencies = [
  "image",
  "jiff 1.0.1",
  "keyring-core",
+ "md-5 0.11.0",
  "notify",
  "opendal",
  "opendal-http-transport-reqwest",
@@ -6869,6 +6870,7 @@ dependencies = [
  "encoding_rs",
  "memchr",
  "serde",
+ "tokio",
 ]
 
 [[package]]

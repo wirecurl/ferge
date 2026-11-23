@@ -1,4 +1,5 @@
-//! Where to connect to: the local file system or a server (SFTP, FTP, S3),
+//! Where to connect to: the local file system or a server (SFTP, FTP, S3,
+//! WebDAV),
 //! optionally at a given directory.
 //!
 //! A [`Destination`] has a canonical textual form, its *address*, that is
@@ -18,6 +19,7 @@ pub enum Protocol {
     Sftp,
     Ftp,
     S3,
+    WebDav,
 }
 
 impl Protocol {
@@ -27,16 +29,17 @@ impl Protocol {
             Self::Sftp => "SFTP",
             Self::Ftp => "FTP",
             Self::S3 => "S3",
+            Self::WebDav => "WebDAV",
         }
     }
 
     /// The port a server listens on unless told otherwise (for FTP with
-    /// implicit TLS 990 instead, for S3 over plain HTTP 80).
+    /// implicit TLS 990 instead, for S3 and WebDAV over plain HTTP 80).
     pub fn default_port(self) -> u16 {
         match self {
             Self::Sftp => crate::remote::sftp::DEFAULT_PORT,
             Self::Ftp => 21,
-            Self::S3 => 443,
+            Self::S3 | Self::WebDav => 443,
         }
     }
 }
@@ -52,6 +55,8 @@ pub enum Destination {
     Ftp(FtpTarget),
     /// An S3 endpoint (AWS or a compatible service).
     S3(S3Target),
+    /// A WebDAV server.
+    WebDav(WebDavTarget),
 }
 
 /// How an FTP connection is encrypted.
@@ -195,6 +200,53 @@ impl S3Target {
     }
 }
 
+/// A WebDAV server and an optional start folder. Paths are the paths of
+/// the server's URLs: a service that keeps your files below a path of its
+/// own (Nextcloud's `/remote.php/dav/files/you`) is reached with that path
+/// as the start folder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WebDavTarget {
+    /// Host name or address.
+    pub host: String,
+    pub port: Option<u16>,
+    /// The user to log in as, if the server asks for one.
+    pub user: Option<String>,
+    /// Start folder; `/` if unset.
+    pub path: Option<RemotePath>,
+    /// HTTPS (`davs://`), or plain HTTP (`dav://`), which only goes after
+    /// the user agreed.
+    pub https: bool,
+}
+
+impl WebDavTarget {
+    /// A target for `host`, a host name or address like for
+    /// [`SftpTarget::new`], over HTTPS.
+    pub fn new(host: &str) -> Result<Self> {
+        let host = SftpTarget::new(host)?.host;
+        Ok(Self {
+            host,
+            port: None,
+            user: None,
+            path: None,
+            https: true,
+        })
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.https { "davs" } else { "dav" }
+    }
+
+    /// The port to connect to.
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(if self.https { 443 } else { 80 })
+    }
+
+    /// `user@host:port` with the parts that are set, for labels.
+    pub fn authority(&self) -> String {
+        authority(self.user.as_deref(), &self.host, self.port)
+    }
+}
+
 /// An SFTP server and an optional start directory. Unset values come from
 /// `ssh_config` or the defaults.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -303,6 +355,12 @@ impl Destination {
                         .as_ref()
                         .is_none_or(|region| served.region.as_ref() == Some(region))
             }
+            (Self::WebDav(target), Some(Self::WebDav(served))) => {
+                target.host.eq_ignore_ascii_case(&served.host)
+                    && target.https == served.https
+                    && target.user == served.user
+                    && target.port() == served.port()
+            }
             _ => false,
         }
     }
@@ -313,6 +371,8 @@ impl Destination {
     /// - `ftp://…` (explicit TLS) and `ftps://…` (implicit TLS), the same way
     /// - `s3://[access-key@]endpoint[:port][/bucket[/path]][?region=…]`, and
     ///   `s3+http://…` for plain HTTP
+    /// - `davs://[user@]host[:port][/path]` (HTTPS) and `dav://…` (plain
+    ///   HTTP), the path percent-encoded like the others
     /// - `[user@]host[:port]`, which includes plain `ssh_config` aliases
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
@@ -336,6 +396,17 @@ impl Destination {
             let scheme = if https { "s3" } else { "s3+http" };
             if let Some(rest) = strip_scheme(input, scheme) {
                 return parse_s3(rest, https).map(Self::S3);
+            }
+            let scheme = if https { "davs" } else { "dav" };
+            if let Some(rest) = strip_scheme(input, scheme) {
+                let (authority, path) = split_address(rest)?;
+                let options = SftpOptions::parse_destination(authority)?;
+                let mut target = WebDavTarget::new(&options.host)?;
+                target.port = options.port;
+                target.user = options.user;
+                target.path = path.filter(|path| !path.is_root());
+                target.https = https;
+                return Ok(Self::WebDav(target));
             }
         }
         if input.eq_ignore_ascii_case("local") {
@@ -370,6 +441,7 @@ impl Destination {
             Self::Sftp(target) => target.path.as_ref(),
             Self::Ftp(target) => target.path.as_ref(),
             Self::S3(target) => target.path.as_ref(),
+            Self::WebDav(target) => target.path.as_ref(),
         }
     }
 
@@ -390,6 +462,10 @@ impl Destination {
                 path,
                 ..target.clone()
             }),
+            Self::WebDav(target) => Self::WebDav(WebDavTarget {
+                path,
+                ..target.clone()
+            }),
         }
     }
 
@@ -400,6 +476,7 @@ impl Destination {
             Self::Sftp(target) => target.host.clone(),
             Self::Ftp(target) => target.host.clone(),
             Self::S3(target) => target.host.clone(),
+            Self::WebDav(target) => target.host.clone(),
         }
     }
 
@@ -410,6 +487,7 @@ impl Destination {
             Self::Sftp(_) => Some(Protocol::Sftp),
             Self::Ftp(_) => Some(Protocol::Ftp),
             Self::S3(_) => Some(Protocol::S3),
+            Self::WebDav(_) => Some(Protocol::WebDav),
         }
     }
 }
@@ -440,6 +518,13 @@ impl fmt::Display for Destination {
                 }
                 if let Some(region) = &target.region {
                     write!(f, "?region={region}")?;
+                }
+                Ok(())
+            }
+            Self::WebDav(target) => {
+                write!(f, "{}://{}", target.scheme(), target.authority())?;
+                if let Some(path) = &target.path {
+                    f.write_str(&percent_encode_path(path.as_str()))?;
                 }
                 Ok(())
             }
@@ -640,6 +725,40 @@ mod tests {
             "ftps://example.org",
             "the scheme says which TLS"
         );
+    }
+
+    #[test]
+    fn webdav_destinations() {
+        let Ok(Destination::WebDav(target)) =
+            Destination::parse("DAVS://me@cloud.example.org/remote.php/dav/files/me%20too")
+        else {
+            panic!("not WebDAV");
+        };
+        assert_eq!(target.host, "cloud.example.org");
+        assert_eq!(target.user.as_deref(), Some("me"));
+        assert_eq!(target.port(), 443);
+        assert!(target.https);
+        assert_eq!(
+            target.path.as_ref().map(RemotePath::as_str),
+            Some("/remote.php/dav/files/me too")
+        );
+        let address = Destination::WebDav(target.clone()).address();
+        assert_eq!(
+            address,
+            "davs://me@cloud.example.org/remote.php/dav/files/me%20too"
+        );
+        assert_eq!(
+            Destination::parse(&address).unwrap(),
+            Destination::WebDav(target)
+        );
+        let Ok(Destination::WebDav(plain)) = Destination::parse("dav://127.0.0.1:8080/") else {
+            panic!("not WebDAV");
+        };
+        assert!(!plain.https);
+        assert_eq!(plain.port(), 8080);
+        assert_eq!(plain.path, None, "the root is no start folder");
+        assert_eq!(Destination::WebDav(plain).address(), "dav://127.0.0.1:8080");
+        assert!(Destination::parse("davs://").is_err());
     }
 
     #[test]

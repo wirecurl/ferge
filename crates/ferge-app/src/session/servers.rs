@@ -701,7 +701,10 @@ impl Session {
         for (id, name, destination) in bookmarks {
             let icon = match destination {
                 Destination::Local { .. } => IconName::HardDrive,
-                Destination::Sftp(_) | Destination::Ftp(_) | Destination::S3(_) => IconName::Globe,
+                Destination::Sftp(_)
+                | Destination::Ftp(_)
+                | Destination::S3(_)
+                | Destination::WebDav(_) => IconName::Globe,
             };
             rows.push(Self::render_row(
                 ElementId::Name(format!("favorite-{id:?}").into()),

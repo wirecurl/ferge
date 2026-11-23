@@ -1,11 +1,11 @@
 //! The fields that describe a server, as Quick Connect and the favorite
 //! editor have them: a protocol, the server, port, user and folder, and for
 //! S3 the region. The server field also takes whole addresses
-//! (`user@host:port`, `sftp://…`, `ftp://…`, `s3://…`); an address with a
-//! scheme picks the protocol itself. For S3 it takes an endpoint URL too
-//! (`https://…`, `http://…` for plain HTTP).
+//! (`user@host:port`, `sftp://…`, `ftp://…`, `s3://…`, `davs://…`); an
+//! address with a scheme picks the protocol itself. For S3 and WebDAV it
+//! takes a URL too (`https://…`, `http://…` for plain HTTP).
 
-use ferge_core::{Destination, FtpTarget, FtpTls, RemotePath, S3Target, SftpTarget};
+use ferge_core::{Destination, FtpTarget, FtpTls, RemotePath, S3Target, SftpTarget, WebDavTarget};
 
 /// The protocols to choose from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,14 +17,17 @@ pub(crate) enum Protocol {
     Ftps,
     /// S3 and compatible object stores.
     S3,
+    /// WebDAV over HTTPS (or plain HTTP, if the user agrees).
+    WebDav,
 }
 
 impl Protocol {
-    pub(crate) const CHOICES: [(Self, &'static str); 4] = [
+    pub(crate) const CHOICES: [(Self, &'static str); 5] = [
         (Self::Sftp, "SFTP"),
         (Self::Ftp, "FTP"),
         (Self::Ftps, "FTPS"),
         (Self::S3, "S3"),
+        (Self::WebDav, "WebDAV"),
     ];
 
     /// The protocol of `destination`; `None` for this computer.
@@ -37,6 +40,7 @@ impl Protocol {
                 FtpTls::Implicit => Self::Ftps,
             }),
             Destination::S3(_) => Some(Self::S3),
+            Destination::WebDav(_) => Some(Self::WebDav),
         }
     }
 
@@ -52,6 +56,7 @@ impl Protocol {
             Self::Sftp => "example.org, an address or an ssh_config alias",
             Self::Ftp | Self::Ftps => "example.org or an address",
             Self::S3 => "s3.eu-central-1.amazonaws.com or a URL",
+            Self::WebDav => "cloud.example.org or a URL",
         }
     }
 
@@ -60,7 +65,7 @@ impl Protocol {
             Self::Sftp => "22",
             Self::Ftp => "21",
             Self::Ftps => "990",
-            Self::S3 => "443",
+            Self::S3 | Self::WebDav => "443",
         }
     }
 
@@ -75,6 +80,7 @@ impl Protocol {
         match self {
             Self::Sftp => "From ssh_config, or your login name",
             Self::Ftp | Self::Ftps | Self::S3 => "anonymous if empty",
+            Self::WebDav => "if the server asks for one",
         }
     }
 
@@ -96,6 +102,7 @@ impl Protocol {
     pub(crate) fn path_hint(self) -> &'static str {
         match self {
             Self::S3 => "photos/2024, or empty for all buckets",
+            Self::WebDav => "/remote.php/dav/files/you, or /",
             _ => "The login folder",
         }
     }
@@ -107,6 +114,7 @@ impl Protocol {
             Self::Ftp => "Encrypted with TLS; ferge asks before going without.",
             Self::Ftps => "FTP over TLS from the start, usually on port 990.",
             Self::S3 => "Amazon S3 and compatible stores: R2, B2, MinIO.",
+            Self::WebDav => "Nextcloud, ownCloud and other WebDAV servers.",
         }
     }
 }
@@ -134,7 +142,7 @@ pub(crate) struct Fields<'a> {
 }
 
 /// The fields that show `destination`: `(server, port, user, path,
-/// region)`. Plain HTTP for S3 shows as an `http://` endpoint.
+/// region)`. Plain HTTP for S3 and WebDAV shows as an `http://` URL.
 pub(crate) fn fields(destination: &Destination) -> [String; 5] {
     let port = |port: Option<u16>| port.map(|port| port.to_string()).unwrap_or_default();
     let path =
@@ -164,6 +172,17 @@ pub(crate) fn fields(destination: &Destination) -> [String; 5] {
             target.access_key.clone().unwrap_or_default(),
             path(&target.path),
             target.region.clone().unwrap_or_default(),
+        ],
+        Destination::WebDav(target) => [
+            if target.https {
+                target.host.clone()
+            } else {
+                format!("http://{}", target.host)
+            },
+            port(target.port),
+            target.user.clone().unwrap_or_default(),
+            path(&target.path),
+            String::new(),
         ],
         Destination::Local { path: local } => [
             String::new(),
@@ -228,6 +247,14 @@ pub(crate) fn destination(protocol: Protocol, fields: Fields<'_>) -> Result<Dest
             target.https = parts.https;
             Destination::S3(target)
         }
+        Protocol::WebDav => {
+            let mut target = WebDavTarget::new(&parts.host).map_err(|_| invalid())?;
+            target.port = parts.port;
+            target.user = parts.user;
+            target.path = parts.path.filter(|path| !path.is_root());
+            target.https = parts.https;
+            Destination::WebDav(target)
+        }
     })
 }
 
@@ -252,15 +279,19 @@ impl Parts {
 /// What the server field says, and the protocol: the chosen one, unless
 /// an address with a scheme names another. `None` if it is no server.
 fn parse_server(protocol: Protocol, server: &str) -> Option<(Protocol, Parts)> {
-    // An endpoint URL, as S3 services give them, or an endpoint without
-    // a scheme (`s3.amazonaws.com/bucket`).
-    let endpoint = match protocol {
-        Protocol::S3 => strip_scheme(server, "https")
-            .map(|rest| format!("s3://{rest}"))
-            .or_else(|| strip_scheme(server, "http").map(|rest| format!("s3+http://{rest}")))
-            .or_else(|| (!server.contains("://")).then(|| format!("s3://{server}"))),
+    // A URL, as S3 services and WebDAV servers give them, or a server
+    // without a scheme (`s3.amazonaws.com/bucket`, `cloud.example.org/dav`).
+    let schemes = match protocol {
+        Protocol::S3 => Some(("s3", "s3+http")),
+        Protocol::WebDav => Some(("davs", "dav")),
         _ => None,
     };
+    let endpoint = schemes.and_then(|(secure, plain)| {
+        strip_scheme(server, "https")
+            .map(|rest| format!("{secure}://{rest}"))
+            .or_else(|| strip_scheme(server, "http").map(|rest| format!("{plain}://{rest}")))
+            .or_else(|| (!server.contains("://")).then(|| format!("{secure}://{server}")))
+    });
     Some(
         match Destination::parse(endpoint.as_deref().unwrap_or(server)).ok()? {
             Destination::S3(target) => (
@@ -269,6 +300,13 @@ fn parse_server(protocol: Protocol, server: &str) -> Option<(Protocol, Parts)> {
                     region: target.region,
                     https: target.https,
                     ..Parts::new(target.host, target.port, target.access_key, target.path)
+                },
+            ),
+            Destination::WebDav(target) => (
+                Protocol::WebDav,
+                Parts {
+                    https: target.https,
+                    ..Parts::new(target.host, target.port, target.user, target.path)
                 },
             ),
             Destination::Ftp(target) => (
@@ -314,8 +352,8 @@ fn fill_in_region(parts: &mut Parts, region: &str) -> Result<(), String> {
 
 /// The protocol the scheme of an address in the server field names, if
 /// it names one: the form follows it while it is typed, so that its fields
-/// and hints fit. Endpoint URLs (`https://…`) name none; they are S3 only
-/// when S3 is chosen.
+/// and hints fit. URLs (`https://…`) name none; they are S3 or WebDAV only
+/// when that is chosen.
 pub(crate) fn named_protocol(server: &str) -> Option<Protocol> {
     let (scheme, _) = server.trim().split_once("://")?;
     [
@@ -324,6 +362,8 @@ pub(crate) fn named_protocol(server: &str) -> Option<Protocol> {
         ("ftps", Protocol::Ftps),
         ("s3", Protocol::S3),
         ("s3+http", Protocol::S3),
+        ("davs", Protocol::WebDav),
+        ("dav", Protocol::WebDav),
     ]
     .into_iter()
     .find_map(|(name, protocol)| scheme.eq_ignore_ascii_case(name).then_some(protocol))
@@ -420,6 +460,13 @@ mod tests {
                 target.access_key.clone(),
                 target.path.as_ref().map(ToString::to_string),
             ),
+            Destination::WebDav(target) => (
+                protocol,
+                target.host.clone(),
+                target.port,
+                target.user.clone(),
+                target.path.as_ref().map(ToString::to_string),
+            ),
             Destination::Local { .. } => unreachable!(),
         }
     }
@@ -507,6 +554,8 @@ mod tests {
         assert_eq!(named_protocol(" ftps://host"), Some(Protocol::Ftps));
         assert_eq!(named_protocol("ftp://host"), Some(Protocol::Ftp));
         assert_eq!(named_protocol("sftp://host"), Some(Protocol::Sftp));
+        assert_eq!(named_protocol("davs://host"), Some(Protocol::WebDav));
+        assert_eq!(named_protocol("DAV://host"), Some(Protocol::WebDav));
         assert_eq!(named_protocol("https://s3.example.org"), None);
         assert_eq!(named_protocol("s3"), None, "not yet an address");
         assert_eq!(named_protocol("me@host"), None);
@@ -602,6 +651,51 @@ mod tests {
                 ..fields("s3://h/b?region=eu-west-1", "", "", "")
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn webdav_takes_urls() {
+        let dav = |fields: Fields<'_>| match destination(Protocol::WebDav, fields) {
+            Ok(Destination::WebDav(target)) => Ok(target),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        };
+        let target = dav(fields(
+            "https://cloud.example.org/remote.php/dav/files/me",
+            "",
+            "me",
+            "",
+        ))
+        .unwrap();
+        assert!(target.https);
+        assert_eq!(target.host, "cloud.example.org");
+        assert_eq!(target.user.as_deref(), Some("me"));
+        assert_eq!(
+            target.path.as_ref().map(RemotePath::as_str),
+            Some("/remote.php/dav/files/me")
+        );
+        let plain = dav(fields("http://127.0.0.1:8080", "", "", "/")).unwrap();
+        assert!(!plain.https);
+        assert_eq!((plain.port, plain.path.clone()), (Some(8080), None));
+        assert_eq!(
+            fields_of(&Destination::WebDav(plain)),
+            ["http://127.0.0.1", "8080", "", "", ""]
+        );
+        let bare = dav(fields("nas.local", "", "", "/share")).unwrap();
+        assert!(bare.https);
+        assert_eq!(bare.path.as_ref().map(RemotePath::as_str), Some("/share"));
+        // An address picks WebDAV whatever was chosen.
+        assert_eq!(
+            destination(Protocol::Sftp, fields("dav://me@nas.local/x", "", "", ""))
+                .map(|d| parts(&d)),
+            Ok(shown(
+                Protocol::WebDav,
+                "nas.local",
+                None,
+                Some("me"),
+                Some("/x")
+            ))
         );
     }
 

@@ -5,7 +5,9 @@
 # other as sshd:22 and sshd2:22. ftp serves the same fixtures over FTP:
 # vsftpd with explicit, implicit and no TLS, ProFTPD (for MLSD) with explicit
 # TLS. The passive ports are mapped one to one, since the servers announce
-# them. s3 is MinIO over HTTPS (with the fixtures) and plain HTTP.
+# them. s3 is MinIO over HTTPS (with the fixtures) and plain HTTP. dav is
+# Apache with WebDAV over HTTPS (Basic login) and plain HTTP (Digest login),
+# serving the same fixtures.
 name: ${FERGE_TESTSERVER_NAME:-ferge-testserver}
 
 services:
@@ -72,5 +74,22 @@ services:
       interval: 1s
       timeout: 2s
       start_period: 180s
+      retries: 3
+    restart: unless-stopped
+
+  dav:
+    build:
+      context: .
+      dockerfile: dav.Dockerfile
+    image: ${FERGE_TESTSERVER_NAME:-ferge-testserver}-dav:latest
+    init: true
+    ports:
+      - "127.0.0.1:${FERGE_TEST_DAV_PORT:-2443}:443"
+      - "127.0.0.1:${FERGE_TEST_DAV_PLAIN_PORT:-2480}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/ferge-fixtures-ready && nc -z 127.0.0.1 443 && nc -z 127.0.0.1 80"]
+      interval: 1s
+      timeout: 2s
+      start_period: 120s
       retries: 3
     restart: unless-stopped

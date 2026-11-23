@@ -4,7 +4,7 @@ PLAN.md is the binding source for technology, architecture and performance budge
 
 ## Layout
 
-- `crates/ferge-core` – UI-independent core: remote backends (`local`, `sftp`, `ftp`, `s3` through OpenDAL), `tls`
+- `crates/ferge-core` – UI-independent core: remote backends (`local`, `sftp`, `ftp`, `s3` through OpenDAL, `webdav`), `tls`
   (certificate checks and the questions about them), listings, `transfer` (queue,
   pause/resume, conflicts), `library` (SQLite: favorites, folders, history), `secrets`
   (keyring / encrypted file), `settings` (TOML file, edited in place, watched), `desktop`
@@ -37,9 +37,9 @@ the above plus the integration tests against the test servers. Actions in workfl
 ## Test server
 
 ```sh
-./testserver/up.sh               # OpenSSH on 127.0.0.1:2222 and :2223, vsftpd, ProFTPD and MinIO (see below), waits until ready
+./testserver/up.sh               # OpenSSH on 127.0.0.1:2222 and :2223, vsftpd, ProFTPD, MinIO and Apache (see below), waits until ready
 ./testserver/down.sh             # stop and remove (fixtures are regenerated on next start)
-cargo test --workspace -- --include-ignored   # includes SFTP, FTP, S3 and direct-transfer tests
+cargo test --workspace -- --include-ignored   # includes SFTP, FTP, S3, WebDAV and direct-transfer tests
 ```
 
 Two FTP servers serve the same fixtures. vsftpd lists with `LIST`: explicit TLS (or none) on
@@ -60,6 +60,13 @@ bucket `ferge-empty` for writing; over plain HTTP on :2901 in the default region
 `FERGE_TEST_S3_PORT` and `FERGE_TEST_S3_PLAIN_PORT` move them. MinIO no longer publishes images;
 the Dockerfile takes the binary from Chainguard's, pinned by digest. `testserver/load_s3.py`
 loads the fixtures (about 20 s).
+
+Apache with `mod_dav` serves WebDAV (user `ferge`, password `ferge`) with the fixtures at the
+root (`/many`, `/tree`, the latter without symlinks, which Apache leaves out): over HTTPS with a
+Basic login on 127.0.0.1:2443, over plain HTTP with a Digest login (MD5) on :2480. Its
+self-signed certificate is saved to `.testserver/dav-cert.pem`. `FERGE_TEST_DAV_PORT` and
+`FERGE_TEST_DAV_PLAIN_PORT` move them. It has an image of its own on Debian (`dav.Dockerfile`):
+Alpine's Apache keeps its lock database in gdbm, which answers parallel writes with 500.
 
 The second server (`ferge-test2`, port 2223, no fixtures) exists for direct transfers between
 servers; inside the compose network the two reach each other as `sshd:22` and `sshd2:22`.
@@ -95,7 +102,8 @@ measures FTP, `--s3-only` only S3.
 
 Running the app against the test server: `cargo run -- -F .testserver/ssh_config sftp://ferge-test/home/ferge/many`,
 or over FTP `cargo run -- ftp://ferge@127.0.0.1:2121/home/ferge/many` (password `ferge`), or S3
-`cargo run -- s3://ferge@127.0.0.1:2900/ferge/many` (secret key `ferge-secret`).
+`cargo run -- s3://ferge@127.0.0.1:2900/ferge/many` (secret key `ferge-secret`), or WebDAV
+`cargo run -- davs://ferge@127.0.0.1:2443/many` (password `ferge`).
 Certificates accepted with "Trust and connect" and servers allowed without encryption are
 recorded in `known_certificates` in the data directory.
 

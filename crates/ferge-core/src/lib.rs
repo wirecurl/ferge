@@ -26,7 +26,9 @@ pub mod settings;
 pub mod tls;
 pub mod transfer;
 
-pub use destination::{Destination, FtpTarget, FtpTls, Protocol, S3Target, SftpTarget};
+pub use destination::{
+    Destination, FtpTarget, FtpTls, Protocol, S3Target, SftpTarget, WebDavTarget,
+};
 pub use entry::{Entry, EntryKind, Metadata};
 pub use error::{CertificateError, ElevationError, Error, HostKeyError, Result};
 pub use path::{EntryName, RemotePath};

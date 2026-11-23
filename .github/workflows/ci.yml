@@ -97,7 +97,7 @@ jobs:
       - name: Tests
         timeout-minutes: 5
         run: cargo test --workspace --locked --profile ci
-      - name: Start the SFTP, FTP and S3 test servers
+      - name: Start the SFTP, FTP, S3 and WebDAV test servers
         run: ./testserver/up.sh
       - name: SFTP integration tests
         timeout-minutes: 5
@@ -108,6 +108,9 @@ jobs:
       - name: S3 integration tests
         timeout-minutes: 5
         run: cargo test --workspace --test s3 --locked --profile ci -- --ignored
+      - name: WebDAV integration tests
+        timeout-minutes: 5
+        run: cargo test --workspace --test webdav --locked --profile ci -- --ignored
       - name: Direct transfer integration tests
         timeout-minutes: 15
         run: cargo test --workspace --test direct --locked --profile ci -- --ignored

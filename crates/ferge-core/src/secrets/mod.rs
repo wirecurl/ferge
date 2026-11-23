@@ -99,6 +99,12 @@ impl SecretId {
                 host,
                 port,
             } => format!("s3-secret:{user}@{host}:{port}"),
+            Self::Password {
+                protocol: Protocol::WebDav,
+                user,
+                host,
+                port,
+            } => format!("webdav-password:{user}@{host}:{port}"),
             Self::KeyPassphrase(path) => format!("passphrase:{}", path.display()),
             Self::SudoPassword { user, host, port } => format!("sudo:{user}@{host}:{port}"),
         }
@@ -223,6 +229,14 @@ mod tests {
         assert_eq!(
             password(Protocol::S3).label(),
             "ferge: S3 secret key for me@example.org:21"
+        );
+        assert_eq!(
+            password(Protocol::WebDav).account(),
+            "webdav-password:me@example.org:21"
+        );
+        assert_eq!(
+            password(Protocol::WebDav).label(),
+            "ferge: WebDAV password for me@example.org:21"
         );
     }
 }

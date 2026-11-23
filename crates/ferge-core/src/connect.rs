@@ -15,6 +15,7 @@ use crate::remote::ftp::{FtpOptions, FtpRemote};
 use crate::remote::local::LocalRemote;
 use crate::remote::s3::{S3Options, S3Remote};
 use crate::remote::sftp::{SftpRemote, SshConfigSource};
+use crate::remote::webdav::{WebDavOptions, WebDavRemote};
 
 /// What a connection needs besides its destination.
 #[derive(Clone, Debug, Default)]
@@ -84,6 +85,16 @@ pub async fn connect(
             Ok(Connection {
                 account: s3.account(),
                 remote: Arc::new(s3),
+                sftp: None,
+            })
+        }
+        Destination::WebDav(target) => {
+            let mut dav_options = WebDavOptions::new(target);
+            dav_options.password.clone_from(&options.password);
+            let dav = WebDavRemote::connect(dav_options, interaction).await?;
+            Ok(Connection {
+                account: dav.account(),
+                remote: Arc::new(dav),
                 sftp: None,
             })
         }

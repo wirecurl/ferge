@@ -35,11 +35,12 @@ enum Kind {
 }
 
 impl Kind {
-    const CHOICES: [(Self, &'static str); 5] = [
+    const CHOICES: [(Self, &'static str); 6] = [
         (Self::Server(Protocol::Sftp), "SFTP"),
         (Self::Server(Protocol::Ftp), "FTP"),
         (Self::Server(Protocol::Ftps), "FTPS"),
         (Self::Server(Protocol::S3), "S3"),
+        (Self::Server(Protocol::WebDav), "WebDAV"),
         (Self::Local, "Local"),
     ];
 }
@@ -240,6 +241,7 @@ impl BookmarkEditor {
                 Destination::Sftp(target) => target.host.clone(),
                 Destination::Ftp(target) => target.host.clone(),
                 Destination::S3(target) => target.bucket().unwrap_or(&target.host).to_owned(),
+                Destination::WebDav(target) => target.host.clone(),
                 Destination::Local { path } => path
                     .as_ref()
                     .and_then(|path| path.file_name().map(str::to_owned))
@@ -443,7 +445,7 @@ impl Render for BookmarkEditor {
 /// The hint in the directory field.
 fn path_hint(kind: Kind) -> &'static str {
     match kind {
-        Kind::Server(Protocol::S3) => Protocol::S3.path_hint(),
+        Kind::Server(protocol @ (Protocol::S3 | Protocol::WebDav)) => protocol.path_hint(),
         _ => "Login or home directory",
     }
 }

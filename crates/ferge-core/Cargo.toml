@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 argon2.workspace = true
+base64ct = { workspace = true, features = ["alloc"] }
 async-trait.workspace = true
 bytes.workspace = true
 calamine.workspace = true
@@ -22,6 +23,7 @@ hmac.workspace = true
 http.workspace = true
 image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "png", "pnm", "tiff", "webp"] }
 jiff.workspace = true
+md-5.workspace = true
 notify.workspace = true
 opendal.workspace = true
 opendal-http-transport-reqwest.workspace = true
@@ -62,7 +64,6 @@ zbus-secret-service-keyring-store.workspace = true
 apple-native-keyring-store.workspace = true
 
 [dev-dependencies]
-base64ct = { workspace = true, features = ["alloc"] }
 rcgen.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 

@@ -5,8 +5,8 @@
 # ferge
 
 **A fast, keyboard-first file transfer client for Linux and macOS.**<br>
-SFTP, FTP, FTPS and S3 in a native app that never makes you wait, copies straight from server
-to server and works as root through sudo.
+SFTP, FTP, FTPS, S3 and WebDAV in a native app that never makes you wait, copies straight from
+server to server and works as root through sudo.
 
 [![CI](https://github.com/wirecurl/ferge/actions/workflows/ci.yml/badge.svg)](https://github.com/wirecurl/ferge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/wirecurl/ferge?label=release)](https://github.com/wirecurl/ferge/releases/latest)
@@ -118,6 +118,8 @@ list.
   [OpenDAL](https://opendal.apache.org): the buckets, their folders page by page, large files
   uploaded in parts several at a time. Objects appear only once complete, never replace one
   unasked, and keep their modification time (as `x-amz-meta-mtime`, like rclone).
+- **WebDAV** (Nextcloud, ownCloud, Apache, many NAS) with listings that show as they arrive,
+  streamed uploads, Digest and Basic logins, and renames that never replace unasked.
 - **Strict host key checking** with OpenSSH semantics: hashed names, wildcards, `@revoked`.
   Unknown keys are confirmed, changed keys are refused.
 - **Safe transfers:** files are written as `name.ferge-part` and renamed when complete, keeping
@@ -180,6 +182,7 @@ ferge myserver                          # an ssh_config alias, opened on the rig
 ferge sftp://alice@example.org:2222/srv # user, port and start directory
 ferge ftps://alice@ftp.example.org/www  # FTP over TLS (ftp:// asks the server for TLS first)
 ferge s3://AKIA…@s3.eu-central-1.amazonaws.com/photos  # an S3 bucket (s3+http:// for plain HTTP)
+ferge davs://me@cloud.example.org/remote.php/dav/files/me  # WebDAV (dav:// for plain HTTP)
 ferge /var/log                          # local folder
 ferge -F ./ssh_config myserver          # use another SSH client configuration
 ```
@@ -264,9 +267,9 @@ that every portal backend provides), including the text scaling factor.
 ## Roadmap
 
 ferge 0.1.0 is the first release: browsing, previews, file operations and transfers over SFTP,
-with favorites, history, saved passwords and working as root. FTP, FTPS and S3-compatible
-storage (AWS, R2, B2, MinIO) are done on `main` and come with the next release. Next up is
-WebDAV, then folder sync with a dry run before anything changes. The full plan is in
+with favorites, history, saved passwords and working as root. FTP, FTPS, S3-compatible
+storage (AWS, R2, B2, MinIO) and WebDAV are done on `main` and come with the next release.
+Next up is folder sync with a dry run before anything changes. The full plan is in
 [PLAN.md](PLAN.md).
 
 ## Development
@@ -281,7 +284,7 @@ cargo build --release && cargo run --release -p ferge-bench
 ./packaging/build.sh             # binary for packages and releases, without this machine's paths
 ```
 
-CI runs formatting, clippy, the tests, the SFTP, FTP and S3 integration tests against the test
+CI runs formatting, clippy, the tests, the SFTP, FTP, S3 and WebDAV integration tests against the test
 servers and `cargo deny` on every push to `main` and every pull request, and the macOS build on
 `main`.
 

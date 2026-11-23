@@ -1,5 +1,6 @@
 # OpenSSH, vsftpd, ProFTPD and MinIO test servers for ferge's integration tests
-# and benchmarks. Start it with ./testserver/up.sh; see CLAUDE.md.
+# and benchmarks (WebDAV has dav.Dockerfile). Start them with
+# ./testserver/up.sh; see CLAUDE.md.
 
 # MinIO publishes no images any more; Chainguard builds it from the sources.
 # Its binary is static and runs on Alpine as well.

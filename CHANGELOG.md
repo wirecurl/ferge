@@ -28,13 +28,19 @@ All notable changes to ferge are listed here. The format follows
   uploads go on where they stopped after a pause, a lost connection or a restart, as over SFTP
   and FTP; a cancelled one is removed from the server, also when that has to wait until the
   server can be reached again.
+- WebDAV: `davs://user@host/folder`, and `dav://` over plain HTTP after asking; a server URL
+  (`https://…`) works in the forms too, so Nextcloud is
+  `davs://you@cloud.example.org/remote.php/dav/files/you`. Listings stream as they arrive,
+  uploads stream instead of being held in memory, renaming never replaces unless asked to (and
+  never a folder), and the login is Digest or Basic, as the server asks. Tested against Apache.
 - Copying many files into a folder on a server checks which names are taken with one listing of
   the folder instead of a question per file; on S3 an upload takes three requests instead of
   four (two of them at once), a download two instead of three. Objects whose
   names begin or end with spaces are listed but left alone, rather than mistaken for others.
-- Quick Connect and the favorite editor offer SFTP, FTP, FTPS and S3, with an endpoint, access
-  key, secret key, bucket and region for S3; an address typed with a scheme picks the protocol
-  as it is typed, so that the fields fit, and an `https://` endpoint URL works for S3.
+- Quick Connect and the favorite editor offer SFTP, FTP, FTPS, S3 and WebDAV, with an endpoint,
+  access key, secret key, bucket and region for S3; an address typed with a scheme picks the
+  protocol as it is typed, so that the fields fit, and an `https://` URL works for S3 and
+  WebDAV.
 
 ### Fixed
 

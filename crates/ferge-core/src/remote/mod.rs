@@ -102,7 +102,8 @@ pub struct Capabilities {
     pub permissions: bool,
     /// [`Remote::rename`] takes folders. Where it does not (S3, which has
     /// no folders of its own), a folder is renamed by moving its files
-    /// ([`crate::transfer::TransferQueue::enqueue_move`]).
+    /// ([`crate::transfer::TransferQueue::enqueue_move`]); its top-level
+    /// folders (S3's buckets) cannot be renamed at all.
     pub rename_folders: bool,
 }
 

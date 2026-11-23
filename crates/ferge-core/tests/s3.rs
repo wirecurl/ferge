@@ -1163,6 +1163,15 @@ async fn renames_a_folder_by_moving_its_files() {
 
     let (queue, _events) = TransferQueue::new(4);
     let s3: Arc<dyn Remote> = Arc::new(remote.clone());
+    assert!(matches!(
+        queue.enqueue_move(
+            Arc::clone(&s3),
+            path("/ferge-empty"),
+            name("renamed"),
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        ),
+        Err(Error::Unsupported(_))
+    ));
     let id = queue
         .enqueue_move(
             s3,
@@ -1209,4 +1218,50 @@ async fn renames_a_folder_by_moving_its_files() {
         "nothing left of the old folder"
     );
     cleanup(&remote, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn makes_and_deletes_buckets() {
+    let (remote, _dir) = session().await;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let bucket = RemotePath::root().join(&name(&format!("ferge-made-{stamp}")));
+    remote.mkdir(&bucket).await.unwrap();
+    assert!(
+        names(&remote, &RemotePath::root())
+            .await
+            .contains(&(bucket.file_name().unwrap().to_owned(), EntryKind::Directory))
+    );
+    assert!(matches!(
+        remote.mkdir(&bucket).await,
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        remote.mkdir(&path("/ferge-empty")).await,
+        Err(Error::AlreadyExists { .. })
+    ));
+    let invalid = remote.mkdir(&path("/Not_A_Bucket")).await.unwrap_err();
+    assert!(invalid.to_string().contains("lower-case"), "{invalid}");
+
+    // It holds files like any folder, and goes only once empty.
+    let file = bucket.join(&name("a.txt"));
+    write(&remote, &file, b"a").await.unwrap();
+    assert_eq!(read_all(&remote, &file, 0).await, b"a");
+    let full = remote.delete_dir(&bucket).await.unwrap_err();
+    assert!(full.to_string().contains("not empty"), "{full}");
+    remote.delete_file(&file).await.unwrap();
+    remote.delete_dir(&bucket).await.unwrap();
+    assert!(matches!(
+        remote.delete_dir(&bucket).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert!(
+        !names(&remote, &RemotePath::root())
+            .await
+            .iter()
+            .any(|(listed, _)| listed == bucket.file_name().unwrap())
+    );
 }

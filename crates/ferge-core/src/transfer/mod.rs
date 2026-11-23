@@ -381,6 +381,11 @@ impl TransferQueue {
         let target_dir = item
             .parent()
             .ok_or_else(|| crate::Error::InvalidPath(item.as_str().into()))?;
+        if target_dir.is_root() && !remote.capabilities().rename_folders {
+            return Err(crate::Error::Unsupported(
+                "renaming buckets (make a new one and copy into it)",
+            ));
+        }
         let request = TransferRequest {
             source: Arc::clone(&remote),
             items: vec![item],

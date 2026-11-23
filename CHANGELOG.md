@@ -23,7 +23,8 @@ All notable changes to ferge are listed here. The format follows
   in parts, several at a time. Uploads never replace an object unasked (`If-None-Match`), appear
   only once complete, and keep the source's modification time as `x-amz-meta-mtime`, as rclone
   does. Renaming a file copies it on the server; renaming a folder moves its files one by one as
-  a transfer with progress. The secret key is asked for and saved like a password, and only once
+  a transfer with progress. A new folder at the top makes a bucket, and deleting an empty one
+  there deletes the bucket. The secret key is asked for and saved like a password, and only once
   the server accepted it. Large uploads go on where they stopped after a pause, a lost
   connection or a restart, as over SFTP and FTP; a cancelled one is removed from the server, so
   no unseen parts are left to pay for, also when that has to wait until the server can be

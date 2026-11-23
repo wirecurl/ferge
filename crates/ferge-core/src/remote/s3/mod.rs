@@ -412,6 +412,99 @@ impl S3Remote {
         }
     }
 
+    /// Makes the bucket `name` (a folder at the top), in the region the
+    /// address gives, or else the endpoint's.
+    async fn create_bucket(&self, path: &RemotePath, name: &str) -> Result<()> {
+        if !is_new_bucket_name(name) {
+            return Err(Error::Remote {
+                path: path.clone(),
+                message: "a new bucket's name has 3 to 63 lower-case letters, digits, dots and \
+                          dashes, and begins and ends with a letter or digit"
+                    .into(),
+            });
+        }
+        let mut region = self
+            .inner
+            .given_region
+            .clone()
+            .unwrap_or_else(|| self.inner.region.clone());
+        let http = &self.inner.http;
+        let mut corrected = false;
+        let answer = loop {
+            // us-east-1 is where a bucket goes when no region is named.
+            let body = if region == "us-east-1" {
+                bytes::Bytes::new()
+            } else {
+                bytes::Bytes::from(format!(
+                    "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                     <LocationConstraint>{region}</LocationConstraint></CreateBucketConfiguration>"
+                ))
+            };
+            let answer = http
+                .send_with(
+                    ::http::Method::PUT,
+                    &format!("{}/{}", http.base, encode_segment(name)),
+                    &region,
+                    &[],
+                    body,
+                )
+                .await
+                .map_err(http::once_connected)?;
+            // A server of one region (MinIO) names it when asked for
+            // another; the bucket list takes any, so it was not known yet.
+            match verdict(&answer) {
+                Verdict::OtherRegion(other) if !corrected => {
+                    corrected = true;
+                    region = other;
+                }
+                _ => break answer,
+            }
+        };
+        if answer.is_success() {
+            return Ok(());
+        }
+        Err(match (answer.status, answer.code().as_deref()) {
+            (409, _) | (_, Some("BucketAlreadyOwnedByYou" | "BucketAlreadyExists")) => {
+                Error::AlreadyExists { path: path.clone() }
+            }
+            (401 | 403, _) => Error::PermissionDenied { path: path.clone() },
+            _ => Error::Remote {
+                path: path.clone(),
+                message: answer.message(),
+            },
+        })
+    }
+
+    /// Deletes the bucket `name`, which must be empty.
+    async fn delete_bucket(&self, path: &RemotePath, name: &str) -> Result<()> {
+        let region = self.bucket_region(name).await?;
+        let http = &self.inner.http;
+        let answer = http
+            .send(
+                ::http::Method::DELETE,
+                &format!("/{}", encode_segment(name)),
+                &region,
+            )
+            .await
+            .map_err(http::once_connected)?;
+        if answer.is_success() {
+            self.inner.buckets.lock().await.remove(name);
+            return Ok(());
+        }
+        Err(match (answer.status, answer.code().as_deref()) {
+            (404, _) => Error::NotFound { path: path.clone() },
+            (_, Some("BucketNotEmpty")) | (409, _) => Error::Remote {
+                path: path.clone(),
+                message: "the bucket is not empty".into(),
+            },
+            (401 | 403, _) => Error::PermissionDenied { path: path.clone() },
+            _ => Error::Remote {
+                path: path.clone(),
+                message: answer.message(),
+            },
+        })
+    }
+
     /// The buckets, as folders.
     async fn list_buckets(&self) -> Result<Vec<Entry>> {
         let answer = self
@@ -1200,6 +1293,19 @@ fn place(path: &RemotePath) -> Place<'_> {
     }
 }
 
+/// Whether `name` may name a new bucket: AWS's rules, which the other
+/// services follow (older buckets may have names outside them).
+fn is_new_bucket_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+        })
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !name.contains("..")
+}
+
 /// Percent-encodes a path segment for a URL.
 fn encode_segment(segment: &str) -> String {
     use std::fmt::Write as _;
@@ -1528,8 +1634,10 @@ impl Remote for S3Remote {
     }
 
     async fn delete_dir(&self, path: &RemotePath) -> Result<()> {
-        let Place::Object { bucket, key } = place(path) else {
-            return Err(Error::Unsupported("deleting buckets"));
+        let (bucket, key) = match place(path) {
+            Place::Object { bucket, key } => (bucket, key),
+            Place::Bucket(bucket) => return self.delete_bucket(path, bucket).await,
+            Place::Root => return Err(Error::Unsupported("deleting the bucket list")),
         };
         let key = usable(path, key)?;
         let bucket = self.bucket(bucket).await?;
@@ -1552,8 +1660,10 @@ impl Remote for S3Remote {
     }
 
     async fn mkdir(&self, path: &RemotePath) -> Result<()> {
-        let Place::Object { bucket, key } = place(path) else {
-            return Err(Error::Unsupported("making buckets"));
+        let (bucket, key) = match place(path) {
+            Place::Object { bucket, key } => (bucket, key),
+            Place::Bucket(bucket) => return self.create_bucket(path, bucket).await,
+            Place::Root => return Err(Error::AlreadyExists { path: path.clone() }),
         };
         self.ensure_free(path, bucket, key).await?;
         let operator = self.bucket(bucket).await?.operator;
@@ -2301,6 +2411,10 @@ mod tests {
         let path = |text: &str| RemotePath::parse(text).unwrap();
         assert!(matches!(place(&path("/")), Place::Root));
         assert!(matches!(place(&path("/photos")), Place::Bucket("photos")));
+        assert!(is_new_bucket_name("my-photos.2024"));
+        for name in ["ab", "Photos", "a_b", "-ab", "ab-", "a..b", &"a".repeat(64)] {
+            assert!(!is_new_bucket_name(name), "{name}");
+        }
         assert!(matches!(
             place(&path("/photos/2024/a.jpg")),
             Place::Object {

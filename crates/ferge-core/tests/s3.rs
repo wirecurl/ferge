@@ -1277,3 +1277,60 @@ async fn sync_round_trip() {
     sync_round::round_trip(Arc::new(remote.clone()), &dir).await;
     cleanup(&remote, &dir).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn a_sync_down_from_s3_settles() {
+    let (remote, _dir) = session().await;
+    let dir = scratch(&remote, "down").await;
+    let file = dir.join(&name("kept.txt"));
+    let mut writer = remote.open_writer(&file, 0).await.unwrap();
+    writer.keep_modified(UNIX_EPOCH + Duration::from_mins(26_000_000));
+    writer.write(Bytes::from_static(b"kept")).await.unwrap();
+    writer.finish().await.unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let s3: Arc<dyn Remote> = Arc::new(remote.clone());
+    let local: Arc<dyn Remote> = Arc::new(LocalRemote::new());
+    let options = ferge_core::sync::SyncOptions {
+        mode: ferge_core::sync::SyncMode::Mirror,
+        ignore: ferge_core::sync::IgnoreRules::parse(""),
+    };
+    let target_dir = path(target.path().to_str().unwrap());
+    let compare = || {
+        ferge_core::sync::compare(
+            Arc::clone(&s3),
+            &dir,
+            Arc::clone(&local),
+            &target_dir,
+            &options,
+        )
+    };
+    let first = compare().await.unwrap();
+    let (queue, _events) = TransferQueue::new(4);
+    let id = queue
+        .enqueue_sync(
+            Arc::clone(&s3),
+            Arc::clone(&local),
+            &first,
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        )
+        .unwrap();
+    loop {
+        let snapshot = queue.snapshot().into_iter().find(|s| s.id == id).unwrap();
+        if snapshot.state.is_settled() {
+            assert_eq!(
+                snapshot.state,
+                TransferState::Completed,
+                "{:?}",
+                snapshot.errors
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        compare().await.unwrap().is_empty(),
+        "the second comparison finds nothing"
+    );
+    cleanup(&remote, &dir).await;
+}

@@ -748,7 +748,7 @@ impl Workspace {
         if let Some(Dialog::Editor { editor, .. }) = &self.dialog {
             editor.update(cx, |_, cx| BookmarkEditor::cancel(cx));
         } else if let Some(Dialog::Sync { dialog, .. }) = &self.dialog {
-            dialog.update(cx, |_, cx| SyncDialog::close(cx));
+            dialog.update(cx, SyncDialog::close);
         } else {
             self.close_dialog(window, cx);
         }

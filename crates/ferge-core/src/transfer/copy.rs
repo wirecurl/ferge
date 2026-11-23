@@ -275,6 +275,9 @@ async fn copy_file(
     if let super::Mode::Move { .. } = transfer.mode {
         return move_file(transfer, file, &destination, replace).await;
     }
+    if replace {
+        check_replaced(transfer, &destination).await?;
+    }
     let capabilities = target.capabilities();
     let method = if capabilities.atomic_writes {
         // The file appears only once it is complete: no partial file. The
@@ -337,6 +340,25 @@ async fn copy_file(
         tracing::debug!(path = %destination, %error, "could not keep the modification time");
     }
     Ok(Outcome::Copied(method))
+}
+
+/// For a sync: fails if `destination`, about to be replaced, changed since
+/// the comparison.
+async fn check_replaced(transfer: &Transfer, destination: &RemotePath) -> Result<()> {
+    let super::Mode::Sync { replacing, .. } = &transfer.mode else {
+        return Ok(());
+    };
+    let Some(seen) = replacing.get(destination) else {
+        return Ok(());
+    };
+    match transfer.target().stat_file(destination).await {
+        Ok(now) if !seen.matches(&now) => Err(Error::Remote {
+            path: destination.clone(),
+            message: "changed since the comparison, not replaced".into(),
+        }),
+        Ok(_) | Err(Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Moves `file` to `destination` on the server itself, by renaming: no

@@ -157,9 +157,7 @@ impl SyncDialog {
 
     /// Back to the choices, stopping a comparison that runs.
     fn back(&mut self, cx: &mut Context<Self>) {
-        if let Stage::Comparing { abort, .. } = &self.stage {
-            abort.abort();
-        }
+        self.stop_comparing();
         self.stage = Stage::Setup;
         cx.notify();
     }
@@ -191,8 +189,16 @@ impl SyncDialog {
         !preview.is_empty() && (!preview.deletes_much() || confirmed)
     }
 
-    pub(crate) fn close(cx: &mut Context<Self>) {
+    /// Closes the dialog, stopping a comparison that runs.
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_comparing();
         cx.emit(SyncEvent::Close);
+    }
+
+    fn stop_comparing(&self) {
+        if let Stage::Comparing { abort, .. } = &self.stage {
+            abort.abort();
+        }
     }
 
     fn render_sides(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -291,7 +297,7 @@ impl SyncDialog {
                     .child(
                         Button::new("sync-cancel")
                             .label("Cancel")
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| Self::close(cx))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
                     )
                     .child(
                         Button::new("sync-compare")
@@ -435,7 +441,7 @@ impl SyncDialog {
                     .map(|problem| div().text_small().text_color(muted).child(problem.clone())),
             )
             .when(asks, |this| {
-                let deleted = preview.count(SyncAction::Delete);
+                let deleted = preview.deleted_files();
                 this.child(
                     v_flex()
                         .gap_1()
@@ -475,6 +481,13 @@ impl SyncDialog {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start(cx))),
                     ),
             )
+    }
+}
+
+impl Drop for SyncDialog {
+    fn drop(&mut self) {
+        // A comparison nobody waits for any more stops its listings.
+        self.stop_comparing();
     }
 }
 

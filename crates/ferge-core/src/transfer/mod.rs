@@ -406,15 +406,32 @@ impl TransferQueue {
         resolver: Arc<dyn ConflictResolver>,
     ) -> crate::Result<TransferId> {
         use crate::sync::SyncAction;
+        crate::sync::check_places(
+            source.as_ref(),
+            &preview.source_dir,
+            target.as_ref(),
+            &preview.target_dir,
+        )?;
         let mut plan = plan::Plan::default();
         for folder in &preview.folders {
             plan.dirs.push(preview.target_path(folder)?);
         }
         let mut deletions = Vec::new();
+        let mut replacing = HashMap::new();
         for item in &preview.items {
             match (item.action, &item.source, &item.target) {
-                (action, Some(metadata), _) if action.copies() => {
+                (action, Some(metadata), seen) if action.copies() => {
                     let destination = preview.target_path(&item.relative)?;
+                    if let Some(seen) = seen.as_ref().filter(|_| action != SyncAction::New) {
+                        replacing.insert(
+                            destination.clone(),
+                            Seen {
+                                size: seen.size,
+                                modified: seen.modified,
+                                times: preview.target_keeps_times(),
+                            },
+                        );
+                    }
                     let file = plan::PlannedFile::new(
                         preview.source_path(&item.relative)?,
                         destination.clone(),
@@ -450,7 +467,10 @@ impl TransferQueue {
         Ok(self.enqueue_with(
             request,
             resolver,
-            Mode::Sync { deletions },
+            Mode::Sync {
+                deletions,
+                replacing,
+            },
             Some(Arc::new(plan)),
         ))
     }
@@ -496,7 +516,7 @@ impl TransferQueue {
         let mut control = Control::new();
         if let Some(plan) = plan {
             let deletions = match &mode {
-                Mode::Sync { deletions } => deletions.len() as u64,
+                Mode::Sync { deletions, .. } => deletions.len() as u64,
                 _ => 0,
             };
             progress
@@ -970,7 +990,31 @@ enum Mode {
     Move { name: EntryName },
     /// Does what a sync preview showed: copies (planned ahead, with their
     /// replacements decided) and, once they all went well, `deletions`.
-    Sync { deletions: Vec<Deletion> },
+    Sync {
+        deletions: Vec<Deletion>,
+        /// The files it replaces, as the comparison saw them: one changed
+        /// since is not replaced.
+        replacing: HashMap<RemotePath, Seen>,
+    },
+}
+
+/// A file in the target as the comparison saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Seen {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    /// Whether the target's times are the files' own; where they tell when
+    /// a file was uploaded, only the size can be compared.
+    times: bool,
+}
+
+impl Seen {
+    /// Whether `now` is still the file the comparison saw.
+    fn matches(&self, now: &crate::entry::Metadata) -> bool {
+        now.kind == crate::entry::EntryKind::File
+            && now.size == self.size
+            && (!self.times || crate::sync::same_time(self.modified, now.modified))
+    }
 }
 
 /// Something a sync deletes in the target, as the preview saw it.
@@ -1484,7 +1528,7 @@ impl Transfer {
                 self.trace_phase("copy", started);
             }
         }
-        if let Mode::Sync { deletions } = &self.mode {
+        if let Mode::Sync { deletions, .. } = &self.mode {
             self.delete_for_sync(deletions).await;
         }
         Ok(())
@@ -1496,13 +1540,22 @@ impl Transfer {
         if deletions.is_empty() || self.control().stop.is_some() {
             return;
         }
-        if self.progress.files_failed.load(Ordering::Relaxed) > 0 {
-            self.control()
-                .record_error("nothing was deleted, as not every file could be copied".into());
+        let done = self.control().deletions_done;
+        let plan = self.control().plan.clone();
+        let copies_failed = plan.is_some_and(|plan| {
+            plan.files
+                .iter()
+                .any(|file| lock(&file.state).status != plan::FileStatus::Done)
+        });
+        if copies_failed {
+            self.control().record_error(if done == 0 {
+                "nothing was deleted, as not every file could be copied".into()
+            } else {
+                "the rest was not deleted, as not every file could be copied".into()
+            });
             return;
         }
         let target = self.target();
-        let done = self.control().deletions_done;
         let started = std::time::Instant::now();
         // Each folder is listed again, once: a file is checked against what
         // its listing says now, as the comparison saw it in one (an S3
@@ -1519,7 +1572,7 @@ impl Transfer {
             let outcome = if deletion.folder {
                 match target.delete_dir(&deletion.path).await {
                     Ok(()) | Err(crate::Error::NotFound { .. }) => Ok(()),
-                    Err(error) => Err(describe(&deletion.path, &error)),
+                    Err(error) => Err(error),
                 }
             } else {
                 let parent = deletion.path.parent().unwrap_or_else(RemotePath::root);
@@ -1532,26 +1585,39 @@ impl Transfer {
                     .get(&parent)
                     .map(|listing| listing.as_ref().map(|names| names.get(name)))
                 {
-                    Some(Ok(Some(now))) if is_as_seen(deletion, now) => target
-                        .delete_file(&deletion.path)
-                        .await
-                        .map_err(|error| describe(&deletion.path, &error)),
+                    Some(Ok(Some(now))) if is_as_seen(deletion, now) => {
+                        target.delete_file(&deletion.path).await
+                    }
                     // Gone already: nothing to do.
                     Some(Ok(None)) | None => Ok(()),
-                    Some(Ok(Some(_))) => Err(format!(
-                        "{}: changed since the comparison, kept",
-                        deletion.path
-                    )),
-                    Some(Err(error)) => Err(describe(&parent, error)),
+                    Some(Ok(Some(_))) => Err(crate::Error::Remote {
+                        path: deletion.path.clone(),
+                        message: "changed since the comparison, kept".into(),
+                    }),
+                    Some(Err(error)) if error.is_connection_lost() => {
+                        listed.remove(&parent);
+                        Err(crate::Error::Disconnected)
+                    }
+                    Some(Err(error)) => Err(crate::Error::Remote {
+                        path: parent.clone(),
+                        message: error.to_string(),
+                    }),
                 }
             };
             match outcome {
                 Ok(()) => {
                     self.progress.files_done.fetch_add(1, Ordering::Relaxed);
                 }
+                // Not this deletion's fault: it is tried again once the
+                // connection is back.
+                Err(error) if error.is_connection_lost() => {
+                    self.stop(Stop::Lost);
+                    return;
+                }
                 Err(error) => {
                     self.progress.files_failed.fetch_add(1, Ordering::Relaxed);
-                    self.control().record_error(error);
+                    self.control()
+                        .record_error(describe(&deletion.path, &error));
                 }
             }
             self.control().deletions_done = index + 1;
@@ -1681,15 +1747,9 @@ async fn list_folder(
 /// Whether a file to delete is, in its folder's listing, still a file of
 /// the size and time the comparison saw there.
 fn is_as_seen(deletion: &Deletion, now: &crate::entry::Metadata) -> bool {
-    let same_time = match (deletion.modified, now.modified) {
-        (Some(seen), Some(now)) => match now.duration_since(seen) {
-            Ok(apart) => apart <= crate::sync::TOLERANCE,
-            Err(earlier) => earlier.duration() <= crate::sync::TOLERANCE,
-        },
-        (None, _) => true,
-        (Some(_), None) => false,
-    };
-    now.kind == crate::entry::EntryKind::File && now.size == deletion.size && same_time
+    now.kind == crate::entry::EntryKind::File
+        && now.size == deletion.size
+        && crate::sync::same_time(deletion.modified, now.modified)
 }
 
 fn describe(path: &RemotePath, error: &crate::Error) -> String {

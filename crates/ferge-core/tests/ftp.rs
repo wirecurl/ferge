@@ -720,3 +720,50 @@ async fn sync_round_trip_vsftpd() {
 async fn sync_round_trip_proftpd() {
     sync_round_trip(Server::Proftpd).await;
 }
+
+async fn an_unreadable_source_folder_stops_mirroring(server: Server) {
+    let (remote, _dir) = session(server).await;
+    let dir = scratch(&remote, "closed").await;
+    let sub = dir.join(&ferge_core::EntryName::new("sub").unwrap());
+    remote.mkdir(&sub).await.unwrap();
+    let inside = sub.join(&ferge_core::EntryName::new("precious.txt").unwrap());
+    remote
+        .write(
+            &inside,
+            futures::stream::iter([Ok(Bytes::from_static(b"p"))]).boxed(),
+        )
+        .await
+        .unwrap();
+    remote.chmod(&sub, 0o100).await.unwrap();
+    let target = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(target.path().join("sub")).unwrap();
+    std::fs::write(target.path().join("sub/precious.txt"), b"p").unwrap();
+    let ftp: Arc<dyn Remote> = Arc::new(remote.clone());
+    let result = ferge_core::sync::compare(
+        ftp,
+        &dir,
+        Arc::new(LocalRemote::new()),
+        &path(target.path().to_str().unwrap()),
+        &ferge_core::sync::SyncOptions {
+            mode: ferge_core::sync::SyncMode::Mirror,
+            ignore: ferge_core::sync::IgnoreRules::parse(""),
+        },
+    )
+    .await;
+    remote.chmod(&sub, 0o755).await.unwrap();
+    assert!(result.is_err(), "taken for empty: {result:?}");
+    assert!(target.path().join("sub/precious.txt").exists());
+    cleanup(&remote, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the FTP test server (./testserver/up.sh)"]
+async fn an_unreadable_source_folder_stops_mirroring_vsftpd() {
+    an_unreadable_source_folder_stops_mirroring(Server::Vsftpd).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the FTP test server (./testserver/up.sh)"]
+async fn an_unreadable_source_folder_stops_mirroring_proftpd() {
+    an_unreadable_source_folder_stops_mirroring(Server::Proftpd).await;
+}

@@ -301,3 +301,91 @@ async fn settled(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
+
+#[tokio::test]
+async fn refuses_folders_within_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/a.txt"), b"a", 1_000_000);
+    for (source, target) in [
+        (dir.path().join("src"), dir.path().to_owned()),
+        (dir.path().to_owned(), dir.path().join("src")),
+        (dir.path().join("src"), dir.path().join("src")),
+    ] {
+        let result = compare(
+            local(),
+            &path(&source),
+            local(),
+            &path(&target),
+            &options(SyncMode::Mirror, ""),
+        )
+        .await;
+        assert!(result.is_err(), "{source:?} into {target:?}");
+    }
+    assert!(dir.path().join("src/a.txt").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_source_skips_stays_in_the_target() {
+    let (source, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (s, t) = (source.path(), target.path());
+    std::fs::create_dir_all(s.join("real")).unwrap();
+    std::os::unix::fs::symlink(s.join("real"), s.join("photos")).unwrap();
+    std::os::unix::fs::symlink(s.join("nowhere"), s.join("notes.txt")).unwrap();
+    write(&t.join("photos/a.jpg"), b"a", 1_000_000);
+    write(&t.join("notes.txt"), b"n", 1_000_000);
+    let preview = compare(
+        local(),
+        &path(s),
+        local(),
+        &path(t),
+        &options(SyncMode::Mirror, ""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        preview.count(SyncAction::Delete),
+        0,
+        "{:?}",
+        actions(&preview)
+    );
+    assert_ne!(preview.problems, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_file_changed_in_the_target_since_the_comparison_is_not_replaced() {
+    let (source, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write(&source.path().join("doc.txt"), b"source, new", 2_000_000);
+    write(&target.path().join("doc.txt"), b"old", 1_000_000);
+    let preview = compare(
+        local(),
+        &path(source.path()),
+        local(),
+        &path(target.path()),
+        &options(SyncMode::Update, ""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(actions(&preview), [("doc.txt", SyncAction::Changed)]);
+    write(&target.path().join("doc.txt"), b"edited there", 3_000_000);
+    let (queue, _events) = TransferQueue::new(DEFAULT_PARALLEL_FILES);
+    let id = queue
+        .enqueue_sync(
+            local(),
+            local(),
+            &preview,
+            Arc::new(FixedPolicy(ConflictAction::Skip)),
+        )
+        .unwrap();
+    let done = settled(&queue, id).await;
+    assert_eq!(done.state, TransferState::Failed);
+    assert!(
+        done.errors[0].contains("changed since the comparison"),
+        "{:?}",
+        done.errors
+    );
+    assert_eq!(
+        std::fs::read(target.path().join("doc.txt")).unwrap(),
+        b"edited there"
+    );
+}

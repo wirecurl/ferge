@@ -37,6 +37,11 @@ All notable changes to ferge are listed here. The format follows
   the folder instead of a question per file; on S3 an upload takes three requests instead of
   four (two of them at once), a download two instead of three. Objects whose
   names begin or end with spaces are listed but left alone, rather than mistaken for others.
+- Servers show their protocol in the lists, tabs and the path bar: a terminal for SFTP, a server
+  for FTP, a database for S3, a cloud for WebDAV.
+- A connection that fails says where it stopped and what to check: a name that was not found, a
+  port nothing answers on, a network that cannot reach the server, a server that does not
+  answer, TLS, the login, or a start folder that is missing or closed.
 - Quick Connect and the favorite editor offer SFTP, FTP, FTPS, S3 and WebDAV, with an endpoint,
   access key, secret key, bucket and region for S3; an address typed with a scheme picks the
   protocol as it is typed, so that the fields fit, and an `https://` URL works for S3 and

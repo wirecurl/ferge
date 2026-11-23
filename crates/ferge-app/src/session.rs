@@ -378,7 +378,8 @@ impl Session {
         self.connecting_to = Some(request.destination.clone());
         self.connect_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = match connecting.await {
-                Ok(result) => result.map_err(|error| error.to_string()),
+                // Where it stopped and what to check.
+                Ok(result) => result.map_err(|error| connect::explain(&error)),
                 Err(error) if error.is_cancelled() => return,
                 Err(error) => Err(format!("the connection attempt failed: {error}")),
             };

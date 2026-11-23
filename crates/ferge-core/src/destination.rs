@@ -172,6 +172,19 @@ impl S3Target {
             .and_then(|path| path.as_str().split('/').find(|part| !part.is_empty()))
     }
 
+    /// Whether `name` can be a bucket name: letters, digits, `.`, `-` and
+    /// `_`, at most 255 (AWS's rules today are stricter, but older buckets
+    /// and other services allow these). Nothing else may get into a URL.
+    pub fn is_bucket_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 255
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    }
+
     /// Whether `region` can be a region name (`eu-central-1`, `auto`).
     pub fn is_region(region: &str) -> bool {
         !region.is_empty()
@@ -447,6 +460,11 @@ fn parse_s3(rest: &str, https: bool) -> Result<S3Target> {
     target.access_key = options.user;
     target.path = path.filter(|path| !path.is_root());
     target.https = https;
+    if let Some(bucket) = target.bucket()
+        && !S3Target::is_bucket_name(bucket)
+    {
+        return Err(Error::Config(format!("invalid bucket name {bucket:?}")));
+    }
     for pair in query.into_iter().flat_map(|query| query.split('&')) {
         match pair.split_once('=') {
             Some(("region", region)) if S3Target::is_region(region) => {
@@ -687,6 +705,9 @@ mod tests {
             "s3://host/b?region=",
             "s3://host/b?region=a/b",
             "s3://host/b?acl=public",
+            "s3://host/a%3Fb/x",
+            "s3://host/a%23b",
+            "s3://host/b%20c",
         ] {
             assert!(Destination::parse(bad).is_err(), "{bad:?}");
         }

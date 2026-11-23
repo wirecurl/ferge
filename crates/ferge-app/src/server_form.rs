@@ -253,11 +253,13 @@ impl Parts {
 /// What the server field says, and the protocol: the chosen one, unless
 /// an address with a scheme names another. `None` if it is no server.
 fn parse_server(protocol: Protocol, server: &str) -> Option<(Protocol, Parts)> {
-    // An endpoint URL, as S3 services give them.
+    // An endpoint URL, as S3 services give them, or an endpoint without
+    // a scheme (`s3.amazonaws.com/bucket`).
     let endpoint = match protocol {
         Protocol::S3 => strip_scheme(server, "https")
             .map(|rest| format!("s3://{rest}"))
-            .or_else(|| strip_scheme(server, "http").map(|rest| format!("s3+http://{rest}"))),
+            .or_else(|| strip_scheme(server, "http").map(|rest| format!("s3+http://{rest}")))
+            .or_else(|| (!server.contains("://")).then(|| format!("s3://{server}"))),
         _ => None,
     };
     Some(
@@ -537,6 +539,13 @@ mod tests {
             fields_of(&Destination::S3(plain)),
             ["http://127.0.0.1", "9000", "", "", ""]
         );
+        let bare = s3(fields("AKID@s3.amazonaws.com/photos", "", "", "")).unwrap();
+        assert_eq!(bare.access_key.as_deref(), Some("AKID"));
+        assert_eq!(
+            (bare.host.as_str(), bare.bucket()),
+            ("s3.amazonaws.com", Some("photos"))
+        );
+        assert!(s3(fields("s3.amazonaws.com/a", "", "", "/b")).is_err());
         // An address picks S3 whatever was chosen, and the fields agree.
         assert_eq!(
             destination(Protocol::Sftp, fields("s3://k@minio.local/b", "", "", ""))

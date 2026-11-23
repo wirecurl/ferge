@@ -24,7 +24,8 @@ All notable changes to ferge are listed here. The format follows
   unseen parts are left to pay for. Uploads never replace an object unasked (`If-None-Match`),
   appear only once complete, and keep the source's modification time as `x-amz-meta-mtime`, as
   rclone does. Renaming a file copies it on the server; folders are copied instead. The secret
-  key is asked for and saved like a password.
+  key is asked for and saved like a password, and only once the server accepted it. Objects whose
+  names begin or end with spaces are listed but left alone, rather than mistaken for others.
 - Quick Connect and the favorite editor offer SFTP, FTP, FTPS and S3, with an endpoint, access
   key, secret key, bucket and region for S3; an address typed with a scheme picks the protocol
   itself, and an `https://` endpoint URL works for S3.

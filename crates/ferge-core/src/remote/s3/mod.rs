@@ -25,7 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
-use opendal::options::{CopyOptions, ListOptions, ReaderOptions, WriteOptions};
+use opendal::options::{CopyOptions, ReaderOptions, WriteOptions};
 use opendal::{ErrorKind, HttpTransporter, Operator};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -120,13 +120,18 @@ struct Inner {
     home: RemotePath,
     /// The region of the endpoint itself, for the bucket list.
     region: String,
+    /// The region of every bucket, if the address gives one: as given, or
+    /// as the server corrected it.
+    given_region: Option<String>,
     /// The buckets used so far, each with its own operator (OpenDAL
     /// works on one bucket at a time).
-    buckets: tokio::sync::Mutex<HashMap<String, Operator>>,
+    buckets: tokio::sync::Mutex<HashMap<String, Bucket>>,
     /// Whether the server takes `If-None-Match: *`, which keeps an upload
     /// from replacing an object. Servers that do not know it ignore it, or
-    /// refuse, after which ferge leaves it out.
+    /// refuse, after which ferge leaves it out and checks first itself.
     conditional_writes: AtomicBool,
+    /// The same for copies on the server (renaming).
+    conditional_copies: AtomicBool,
 }
 
 impl S3Remote {
@@ -174,11 +179,16 @@ impl S3Remote {
             base,
             credentials: None,
         };
+        let mut given_region = options.region.clone();
         if let Some(account) = options.account() {
             let (credentials, found) =
                 log_in(&http, &options, &account, &region, interaction).await?;
             http.credentials = Some(Arc::new(credentials));
             if let Some(found) = found {
+                if given_region.is_some() {
+                    tracing::info!(given = ?given_region, %found, "the server is in another region");
+                    given_region = Some(found.clone());
+                }
                 region = found;
             }
         }
@@ -198,8 +208,10 @@ impl S3Remote {
                 label,
                 home,
                 region,
+                given_region,
                 buckets: tokio::sync::Mutex::new(HashMap::new()),
                 conditional_writes: AtomicBool::new(true),
+                conditional_copies: AtomicBool::new(true),
             }),
         })
     }
@@ -209,12 +221,19 @@ impl S3Remote {
         self.inner.options.account()
     }
 
-    /// The operator for `bucket`, made on first use: in the bucket's
-    /// region, which the server tells unless the address does.
-    async fn bucket(&self, bucket: &str) -> Result<Operator> {
+    /// `bucket`, set up on first use: in the bucket's region, which the
+    /// server tells unless the address does.
+    async fn bucket(&self, bucket: &str) -> Result<Bucket> {
+        let invalid = || Error::Remote {
+            path: RemotePath::root(),
+            message: format!("{bucket:?} is no bucket name ferge can use"),
+        };
+        if !S3Target::is_bucket_name(bucket) {
+            return Err(invalid());
+        }
         let mut buckets = self.inner.buckets.lock().await;
-        if let Some(operator) = buckets.get(bucket) {
-            return Ok(operator.clone());
+        if let Some(known) = buckets.get(bucket) {
+            return Ok(known.clone());
         }
         let region = self.bucket_region(bucket).await?;
         let options = &self.inner.options;
@@ -225,18 +244,37 @@ impl S3Remote {
         } else {
             options.host.clone()
         };
+        let opendal_host = endpoint::host_for_opendal(&host, bucket).ok_or_else(invalid)?;
         let mut builder = opendal::services::S3::default()
             .bucket(bucket)
             .root("/")
-            .endpoint(&endpoint::base_url(options.https, &host, options.port()))
+            .endpoint(&endpoint::base_url(
+                options.https,
+                &opendal_host,
+                options.port(),
+            ))
             .region(&region)
             // Nothing from the environment, ~/.aws or the instance metadata:
             // only what the address and the user said.
             .disable_config_load()
             .disable_ec2_metadata();
-        if endpoint::virtual_host(&host, bucket) {
+        let virtual_host = endpoint::virtual_host(&host, bucket);
+        if virtual_host {
             builder = builder.enable_virtual_host_style();
         }
+        let list_url = if virtual_host {
+            let host = format!("{bucket}.{host}");
+            format!(
+                "{}/",
+                endpoint::base_url(options.https, &host, options.port())
+            )
+        } else {
+            format!(
+                "{}/{}",
+                endpoint::base_url(options.https, &host, options.port()),
+                encode_segment(bucket)
+            )
+        };
         builder = match &self.inner.http.credentials {
             Some(credentials) => builder
                 .access_key_id(&credentials.access_key)
@@ -245,22 +283,68 @@ impl S3Remote {
         };
         let operator =
             Operator::new(builder).map_err(|error| Error::protocol("setting up S3", error))?;
-        let transport = HttpTransporter::new(ReqwestTransport::new(self.inner.http.client.clone()));
+        let transport = HttpTransporter::new(Bounded(ReqwestTransport::new(
+            self.inner.http.client.clone(),
+        )));
         let context = operator.base_context().with_http_transport(transport);
         let operator = operator.with_context(context);
         tracing::debug!(bucket, %region, %host, "S3 bucket");
-        buckets.insert(bucket.to_owned(), operator.clone());
-        Ok(operator)
+        let known = Bucket {
+            operator,
+            list_url,
+            region,
+        };
+        buckets.insert(bucket.to_owned(), known.clone());
+        Ok(known)
     }
 
-    /// The region of `bucket`: as given, from the endpoint's name where it
-    /// says it for every bucket (R2, B2), or as the server tells.
+    /// A page of the folders and files below `prefix` in `bucket`. ferge
+    /// lists itself rather than through OpenDAL, which trims the keys: a
+    /// file `a ` would show as `a`, and opening it would open another.
+    async fn list_page(
+        &self,
+        path: &RemotePath,
+        bucket: &Bucket,
+        prefix: &str,
+        token: Option<&str>,
+        max: usize,
+    ) -> Result<http::Page> {
+        let mut url = format!(
+            "{}?list-type=2&delimiter=%2F&encoding-type=url&max-keys={max}&prefix={}",
+            bucket.list_url,
+            encode_segment(prefix)
+        );
+        if let Some(token) = token {
+            url.push_str("&continuation-token=");
+            url.push_str(&encode_segment(token));
+        }
+        let answer = self
+            .inner
+            .http
+            .send_to(::http::Method::GET, &url, &bucket.region)
+            .await
+            .map_err(http::once_connected)?;
+        if answer.is_success() {
+            return http::parse_page(&answer.body);
+        }
+        Err(match answer.status {
+            404 => Error::NotFound { path: path.clone() },
+            401 | 403 => Error::PermissionDenied { path: path.clone() },
+            _ => Error::Remote {
+                path: path.clone(),
+                message: answer.message(),
+            },
+        })
+    }
+
+    /// The region of `bucket`: as the server tells (also when the address
+    /// names another, which would not work), else as given, else from the
+    /// endpoint's name where it says it for every bucket (R2, B2).
     async fn bucket_region(&self, bucket: &str) -> Result<String> {
         let options = &self.inner.options;
-        if let Some(region) = &options.region {
-            return Ok(region.clone());
-        }
-        if !endpoint::is_aws(&options.host)
+        let given = self.inner.given_region.as_ref();
+        if given.is_none()
+            && !endpoint::is_aws(&options.host)
             && let Some(region) = endpoint::region_of_host(&options.host)
         {
             return Ok(region);
@@ -271,17 +355,24 @@ impl S3Remote {
             .send(
                 ::http::Method::HEAD,
                 &format!("/{}", encode_segment(bucket)),
-                &self.inner.region,
+                given.unwrap_or(&self.inner.region),
             )
-            .await?;
-        if let Some(region) = answer.header("x-amz-bucket-region") {
+            .await
+            .map_err(http::once_connected)?;
+        if let Some(region) = answer
+            .header("x-amz-bucket-region")
+            .filter(|region| S3Target::is_region(region))
+        {
+            if given.is_some_and(|given| given != region) {
+                tracing::info!(bucket, ?given, %region, "the bucket is in another region");
+            }
             return Ok(region.to_owned());
         }
         match answer.status {
             404 => Err(Error::NotFound {
                 path: RemotePath::root().join(&EntryName::new(bucket)?),
             }),
-            _ => Ok(self.inner.region.clone()),
+            _ => Ok(given.unwrap_or(&self.inner.region).clone()),
         }
     }
 
@@ -291,15 +382,20 @@ impl S3Remote {
             .inner
             .http
             .send(::http::Method::GET, "/", &self.inner.region)
-            .await?;
+            .await
+            .map_err(http::once_connected)?;
         if !answer.is_success() {
             let root = RemotePath::root();
             return Err(match answer.status {
-                403 => Error::Remote {
+                401 | 403 => Error::Remote {
                     path: root,
                     message: format!(
-                        "the buckets cannot be listed with this key ({}); put the bucket \
-                         in the address",
+                        "the buckets cannot be listed {} ({}); put the bucket in the address",
+                        if self.inner.http.credentials.is_some() {
+                            "with this key"
+                        } else {
+                            "without a key"
+                        },
                         answer.message()
                     ),
                 },
@@ -311,6 +407,7 @@ impl S3Remote {
         }
         Ok(http::parse_buckets(&answer.body)?
             .into_iter()
+            .filter(|bucket| S3Target::is_bucket_name(&bucket.name))
             .filter_map(|bucket| {
                 Some(Entry {
                     name: EntryName::new(&bucket.name).ok()?,
@@ -332,36 +429,39 @@ impl S3Remote {
         bucket: &str,
         key: &str,
     ) -> Result<Metadata> {
-        let operator = self.bucket(bucket).await?;
-        match operator.stat(key).await {
+        let key = usable(path, key)?;
+        let bucket = self.bucket(bucket).await?;
+        // Both at once: a folder `x/` wins over a file `x`, as in listings.
+        let (file, folder) = futures::join!(
+            bucket.operator.stat(key),
+            self.folder_exists(path, &bucket, key)
+        );
+        if folder? {
+            return Ok(directory());
+        }
+        match file {
             Ok(metadata) => Ok(file_metadata(&metadata)),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                if self
-                    .folder_exists(&operator, key)
-                    .await
-                    .map_err(|error| object_error(path, &error))?
-                {
-                    Ok(directory())
-                } else {
-                    Err(Error::NotFound { path: path.clone() })
-                }
+                Err(Error::NotFound { path: path.clone() })
             }
             Err(error) => Err(object_error(path, &error)),
         }
     }
 
-    /// Whether anything is below `key/`, its marker included.
-    async fn folder_exists(&self, operator: &Operator, key: &str) -> opendal::Result<bool> {
-        let entries = operator
-            .list_options(
-                &format!("{key}/"),
-                ListOptions {
-                    limit: Some(1),
-                    ..ListOptions::default()
-                },
-            )
-            .await?;
-        Ok(!entries.is_empty())
+    /// Whether anything is below `key/`, its marker included. A key that
+    /// may not list is taken to have no folder there.
+    async fn folder_exists(&self, path: &RemotePath, bucket: &Bucket, key: &str) -> Result<bool> {
+        match self
+            .list_page(path, bucket, &format!("{key}/"), None, 1)
+            .await
+        {
+            Ok(page) => Ok(!page.folders.is_empty() || !page.files.is_empty()),
+            Err(Error::PermissionDenied { .. }) => {
+                tracing::debug!(%path, "may not list; assuming no folder there");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Fails with [`Error::AlreadyExists`] if a file or folder is at `path`.
@@ -381,10 +481,27 @@ impl S3Remote {
                 message: "files go into a bucket".into(),
             });
         };
-        let operator = self.bucket(bucket).await?;
+        let key = usable(path, key)?;
+        let bucket_name = bucket.to_owned();
+        let bucket = self.bucket(bucket).await?;
+        self.abort_abandoned(&bucket_name, key).await;
+        // A file `x` would hide a folder `x/` and everything in it.
+        if self.folder_exists(path, &bucket, key).await? {
+            return Err(Error::AlreadyExists { path: path.clone() });
+        }
+        // Without the server's condition, ferge checks itself, so a new
+        // file never replaces one (with a window between the two).
+        if !replace && !self.inner.conditional_writes.load(Ordering::Relaxed) {
+            match bucket.operator.stat(key).await {
+                Ok(_) => return Err(Error::AlreadyExists { path: path.clone() }),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(object_error(path, &error)),
+            }
+        }
         Ok(Box::new(S3Writer {
             remote: self.clone(),
-            operator,
+            operator: bucket.operator,
+            bucket: bucket_name,
             key: key.to_owned(),
             path: path.clone(),
             replace,
@@ -393,6 +510,83 @@ impl S3Remote {
             conditional: false,
             written: 0,
         }))
+    }
+
+    /// The server, as abandoned uploads are kept for it.
+    fn server(&self) -> String {
+        let options = &self.inner.options;
+        endpoint::base_url(options.https, &options.host, options.port())
+    }
+
+    /// Aborts the uploads of `key` in `bucket` that could not be aborted
+    /// before, as far as the server can be reached now. Called before the
+    /// key is written again, so that none of ferge's own uploads of it is
+    /// under way (transfers never write a file twice at once).
+    async fn abort_abandoned(&self, bucket: &str, key: &str) {
+        for abandoned in Abandoned::take(&self.server(), bucket, key) {
+            if !self.abort_uploads(&abandoned).await {
+                abandoned.remember();
+            }
+        }
+    }
+
+    /// Aborts the uploads of `abandoned`'s key that began before it was
+    /// given up. `false` if the server could not be asked (to try again).
+    async fn abort_uploads(&self, abandoned: &Abandoned) -> bool {
+        let Ok(bucket) = self.bucket(&abandoned.bucket).await else {
+            return false;
+        };
+        let http = &self.inner.http;
+        let url = format!(
+            "{}?uploads&prefix={}",
+            bucket.list_url,
+            encode_segment(&abandoned.key)
+        );
+        let answer = match http
+            .send_to(::http::Method::GET, &url, &bucket.region)
+            .await
+        {
+            Ok(answer) if answer.is_success() => answer,
+            // Refused: asking again will not help.
+            Ok(answer) => {
+                tracing::debug!(
+                    status = answer.status,
+                    "cannot list the S3 uploads in progress"
+                );
+                return true;
+            }
+            Err(_) => return false,
+        };
+        let Ok(uploads) = http::parse_uploads(&answer.body) else {
+            return true;
+        };
+        let object = format!(
+            "{}/{}",
+            bucket.list_url.trim_end_matches('/'),
+            abandoned
+                .key
+                .split('/')
+                .map(encode_segment)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        for upload in uploads {
+            let began_before = upload
+                .initiated
+                .is_some_and(|initiated| initiated <= abandoned.before + CLOCK_SLACK);
+            if upload.key != abandoned.key || !began_before {
+                continue;
+            }
+            let url = format!("{object}?uploadId={}", encode_segment(&upload.id));
+            match http
+                .send_to(::http::Method::DELETE, &url, &bucket.region)
+                .await
+            {
+                Ok(_) => tracing::debug!(key = %upload.key, "aborted an abandoned S3 upload"),
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Copies the file `from` to `to` on the server; replaces `to` only if
@@ -416,6 +610,7 @@ impl S3Remote {
                 "moving files between buckets by renaming",
             ));
         }
+        let (source, target) = (usable(from, source)?, usable(to, target)?);
         let metadata = self.object_metadata(from, bucket, source).await?;
         if metadata.is_dir() {
             return Err(Error::Unsupported(
@@ -426,8 +621,8 @@ impl S3Remote {
             // Servers that ignore the condition would replace it.
             self.ensure_free(to, bucket, target).await?;
         }
-        let operator = self.bucket(bucket).await?;
-        let conditional = !replace && self.inner.conditional_writes.load(Ordering::Relaxed);
+        let operator = self.bucket(bucket).await?.operator;
+        let conditional = !replace && self.inner.conditional_copies.load(Ordering::Relaxed);
         let options = CopyOptions {
             if_not_exists: conditional,
             ..CopyOptions::default()
@@ -436,7 +631,7 @@ impl S3Remote {
             Ok(_) => Ok(()),
             Err(error) if conditional && is_not_implemented(&error) => {
                 self.inner
-                    .conditional_writes
+                    .conditional_copies
                     .store(false, Ordering::Relaxed);
                 operator
                     .copy(source, target)
@@ -446,6 +641,44 @@ impl S3Remote {
             }
             Err(error) => Err(object_error(to, &error)),
         }
+    }
+}
+
+/// OpenDAL's HTTP transport, which bounds the answers OpenDAL reads whole
+/// (listing pages, error documents) so that a server cannot fill the
+/// memory with one. Downloads are streams and pass unbounded.
+#[derive(Clone, Debug)]
+struct Bounded(ReqwestTransport);
+
+impl opendal::HttpTransport for Bounded {
+    async fn fetch(
+        &self,
+        request: ::http::Request<opendal::Buffer>,
+    ) -> opendal::Result<::http::Response<opendal::HttpBody>> {
+        let read = request.extensions().get::<opendal::raw::Operation>()
+            == Some(&opendal::raw::Operation::Read);
+        let response = self.0.fetch(request).await?;
+        // A download streams; its error document is read whole like the
+        // rest.
+        if read && response.status().is_success() {
+            return Ok(response);
+        }
+        Ok(response.map(|body| {
+            body.map_inner(|stream| {
+                let mut total = 0_usize;
+                Box::new(stream.map(move |chunk| {
+                    let chunk = chunk?;
+                    total = total.saturating_add(chunk.len());
+                    if total > http::ANSWER_LIMIT {
+                        return Err(opendal::Error::new(
+                            ErrorKind::Unexpected,
+                            "the server's answer is larger than 16 MiB",
+                        ));
+                    }
+                    Ok(chunk)
+                }))
+            })
+        }))
     }
 }
 
@@ -485,7 +718,34 @@ async fn log_in(
             ..http.clone()
         };
         let answer = signed.send(::http::Method::GET, "/", &region).await?;
-        match verdict(&answer) {
+        let mut answer = answer;
+        let verdict = match verdict(&answer) {
+            Verdict::Uncertain => match &options.bucket {
+                // A request for the bucket tells.
+                Some(bucket) => {
+                    let head = signed
+                        .send(
+                            ::http::Method::HEAD,
+                            &format!("/{}", encode_segment(bucket)),
+                            &region,
+                        )
+                        .await?;
+                    let verdict = match head.status {
+                        // Signed requests the server took (a missing
+                        // bucket is a matter of its own).
+                        200..=299 | 404 => Verdict::Accepted,
+                        401 | 403 => Verdict::Rejected,
+                        _ => Verdict::Failed,
+                    };
+                    // What went wrong is told by the last answer.
+                    answer = head;
+                    verdict
+                }
+                None => Verdict::Rejected,
+            },
+            verdict => verdict,
+        };
+        match verdict {
             Verdict::Accepted => return Ok((credentials, found)),
             Verdict::Rejected => {
                 attempt += 1;
@@ -501,7 +761,7 @@ async fn log_in(
                 found = Some(other);
                 secret = Some(credentials.secret_key);
             }
-            Verdict::OtherRegion(_) | Verdict::Failed => {
+            Verdict::OtherRegion(_) | Verdict::Failed | Verdict::Uncertain => {
                 return Err(Error::Remote {
                     path: RemotePath::root(),
                     message: answer.message(),
@@ -519,6 +779,9 @@ enum Verdict {
     Rejected,
     /// The request must be signed for this region.
     OtherRegion(String),
+    /// Refused for a reason the server does not name clearly: the key may
+    /// be wrong, or valid without the right to list buckets.
+    Uncertain,
     /// Something else went wrong.
     Failed,
 }
@@ -548,7 +811,8 @@ fn verdict(answer: &Answer) -> Verdict {
         // The key is fine but may not list buckets.
         "AccessDenied" | "AllAccessDisabled" => Verdict::Accepted,
         _ if answer.status == 401 => Verdict::Rejected,
-        _ if answer.status == 403 => Verdict::Accepted,
+        // A wrong key must not count as working: it would be saved.
+        _ if answer.status == 403 => Verdict::Uncertain,
         _ => Verdict::Failed,
     }
 }
@@ -703,6 +967,10 @@ fn s3_field(error: &opendal::Error, name: &str) -> Option<String> {
 /// goes to the UI as soon as it arrives.
 const PAGE: usize = 1000;
 
+/// Empty pages in a row after which a listing is given up: S3 may send a
+/// few (keys that were deleted meanwhile), but not without end.
+const EMPTY_PAGES: usize = 100;
+
 #[async_trait]
 impl Remote for S3Remote {
     fn label(&self) -> &str {
@@ -753,17 +1021,8 @@ impl Remote for S3Remote {
         match place(path) {
             Place::Root => Ok(directory()),
             Place::Bucket(bucket) => {
-                let operator = self.bucket(bucket).await?;
-                operator
-                    .list_options(
-                        "",
-                        ListOptions {
-                            limit: Some(1),
-                            ..ListOptions::default()
-                        },
-                    )
-                    .await
-                    .map_err(|error| object_error(path, &error))?;
+                let bucket = self.bucket(bucket).await?;
+                self.list_page(path, &bucket, "", None, 1).await?;
                 Ok(directory())
             }
             Place::Object { bucket, key } => self.object_metadata(path, bucket, key).await,
@@ -781,7 +1040,8 @@ impl Remote for S3Remote {
                 message: "is a folder".into(),
             });
         };
-        let operator = self.bucket(bucket).await?;
+        let key = usable(path, key)?;
+        let operator = self.bucket(bucket).await?.operator;
         let reader = operator
             .reader_options(key, ReaderOptions::default())
             .await
@@ -847,11 +1107,18 @@ impl Remote for S3Remote {
     }
 
     async fn rename(&self, from: &RemotePath, to: &RemotePath) -> Result<()> {
+        if from == to {
+            return self.stat(from).await.map(drop);
+        }
         self.copy_object(from, to, false).await?;
         self.delete_file(from).await
     }
 
     async fn rename_replace(&self, from: &RemotePath, to: &RemotePath) -> Result<()> {
+        // Copying onto itself and deleting the original would lose it.
+        if from == to {
+            return self.stat(from).await.map(drop);
+        }
         self.copy_object(from, to, true).await?;
         self.delete_file(from).await
     }
@@ -860,11 +1127,14 @@ impl Remote for S3Remote {
         Err(Error::Unsupported("changing the time of an S3 object"))
     }
 
+    /// Deleting what is not there succeeds, as S3 has it: asking first
+    /// would cost every file of a deleted folder a request.
     async fn delete_file(&self, path: &RemotePath) -> Result<()> {
         let Place::Object { bucket, key } = place(path) else {
             return Err(Error::Unsupported("deleting buckets"));
         };
-        let operator = self.bucket(bucket).await?;
+        let key = usable(path, key)?;
+        let operator = self.bucket(bucket).await?.operator;
         operator
             .delete(key)
             .await
@@ -875,28 +1145,21 @@ impl Remote for S3Remote {
         let Place::Object { bucket, key } = place(path) else {
             return Err(Error::Unsupported("deleting buckets"));
         };
-        let operator = self.bucket(bucket).await?;
+        let key = usable(path, key)?;
+        let bucket = self.bucket(bucket).await?;
         let marker = format!("{key}/");
-        let entries = operator
-            .list_options(
-                &marker,
-                ListOptions {
-                    limit: Some(2),
-                    ..ListOptions::default()
-                },
-            )
-            .await
-            .map_err(|error| object_error(path, &error))?;
-        if entries.is_empty() {
+        let page = self.list_page(path, &bucket, &marker, None, 2).await?;
+        if page.folders.is_empty() && page.files.is_empty() {
             return Err(Error::NotFound { path: path.clone() });
         }
-        if entries.iter().any(|entry| entry.path() != marker) {
+        if !page.folders.is_empty() || page.files.iter().any(|file| file.key != marker) {
             return Err(Error::Remote {
                 path: path.clone(),
                 message: "the folder is not empty".into(),
             });
         }
-        operator
+        bucket
+            .operator
             .delete(&marker)
             .await
             .map_err(|error| object_error(path, &error))
@@ -907,7 +1170,7 @@ impl Remote for S3Remote {
             return Err(Error::Unsupported("making buckets"));
         };
         self.ensure_free(path, bucket, key).await?;
-        let operator = self.bucket(bucket).await?;
+        let operator = self.bucket(bucket).await?.operator;
         // OpenDAL writes the empty `key/` object.
         operator
             .create_dir(&format!("{key}/"))
@@ -964,59 +1227,82 @@ async fn list_into(
         Place::Bucket(bucket) => (bucket, String::new()),
         Place::Object { bucket, key } => (bucket, format!("{key}/")),
     };
-    let operator = remote.bucket(bucket).await?;
-    let lister = operator
-        .lister_options(
-            &prefix,
-            ListOptions {
-                limit: Some(PAGE),
-                ..ListOptions::default()
-            },
-        )
-        .await
-        .map_err(|error| object_error(path, &error))?;
-    let mut pages = lister.ready_chunks(PAGE);
+    let bucket = remote.bucket(bucket).await?;
+    let mut token: Option<String> = None;
     let mut total = 0_usize;
     let mut seen_any = false;
-    while let Some(page) = pages.next().await {
-        let mut entries = Vec::with_capacity(page.len());
-        let mut failure = None;
-        for entry in page {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    failure = Some(object_error(path, &error));
-                    break;
-                }
-            };
-            seen_any = true;
-            let Some(rest) = entry.path().strip_prefix(&prefix) else {
-                continue;
-            };
-            let (name, kind) = match rest.strip_suffix('/') {
-                Some(name) => (name, EntryKind::Directory),
-                None => (rest, EntryKind::File),
-            };
-            // The folder's own marker, and keys with empty or unusable
-            // names (`a//b`, `.`).
-            let Ok(name) = EntryName::new(name) else {
-                continue;
-            };
-            let metadata = match kind {
-                EntryKind::Directory => directory(),
-                _ => file_metadata(entry.metadata()),
-            };
-            entries.push(Entry { name, metadata });
+    let mut empty_pages = 0_usize;
+    let mut names = OneEntryPerName::default();
+    loop {
+        if sender.is_closed() {
+            // Nobody listens any more.
+            return Ok(());
         }
-        total += entries.len();
+        let page = remote
+            .list_page(path, &bucket, &prefix, token.as_deref(), PAGE)
+            .await?;
+        let received = page.folders.len() + page.files.len();
+        seen_any |= received > 0;
+        // Every key counts, also those without a usable name, and a server
+        // that sends empty pages without end is stopped too.
+        total += received;
+        empty_pages = if received == 0 { empty_pages + 1 } else { 0 };
         if total > LISTING_LIMIT {
             return Err(too_many_entries(path));
+        }
+        if empty_pages > EMPTY_PAGES {
+            return Err(Error::Remote {
+                path: path.clone(),
+                message: "the server keeps sending empty parts of the listing".into(),
+            });
+        }
+        let mut entries = Vec::with_capacity(page.folders.len() + page.files.len());
+        // A page's folders before its files, as `OneEntryPerName` wants.
+        for key in &page.folders {
+            if let Some(name) = entry_name(key, &prefix, true) {
+                let entry = Entry {
+                    name,
+                    metadata: directory(),
+                };
+                names.push(key, entry, &mut entries);
+            }
+        }
+        for file in page.files {
+            // The folder's own marker has no name of its own.
+            if let Some(name) = entry_name(&file.key, &prefix, false) {
+                let entry = Entry {
+                    name,
+                    metadata: Metadata {
+                        kind: EntryKind::File,
+                        size: file.size,
+                        modified: file.modified,
+                        permissions: None,
+                    },
+                };
+                names.push(&file.key, entry, &mut entries);
+            }
+        }
+        if page.next.is_none() && !page.truncated {
+            names.finish(&mut entries);
         }
         if !entries.is_empty() && sender.send(Ok(entries)).await.is_err() {
             return Ok(());
         }
-        if let Some(error) = failure {
-            return Err(error);
+        match page.next {
+            None if page.truncated => {
+                return Err(Error::Remote {
+                    path: path.clone(),
+                    message: "the server says the listing goes on, but not where".into(),
+                });
+            }
+            None => break,
+            Some(next) if token.as_deref() == Some(next.as_str()) => {
+                return Err(Error::Remote {
+                    path: path.clone(),
+                    message: "the server sends the same part of the listing again".into(),
+                });
+            }
+            next => token = next,
         }
     }
     if !seen_any && !prefix.is_empty() {
@@ -1033,12 +1319,99 @@ async fn list_into(
     Ok(())
 }
 
+/// `key` if OpenDAL sends it as it is. OpenDAL trims spaces at the ends of
+/// a path and drops empty parts (`a//b`): an object `a ` would be taken for
+/// `a`, read in its place or written over it. ferge refuses such keys.
+fn usable<'a>(path: &RemotePath, key: &'a str) -> Result<&'a str> {
+    if opendal::raw::normalize_path(key) == key {
+        Ok(key)
+    } else {
+        Err(Error::Remote {
+            path: path.clone(),
+            message: "ferge cannot yet work with S3 objects whose names begin or end with \
+                      spaces"
+                .into(),
+        })
+    }
+}
+
+/// The name of the entry with key `key` below `prefix`; `None` for keys
+/// whose names ferge cannot use (empty, `.`, `..`, as in `a//b`).
+fn entry_name(key: &str, prefix: &str, folder: bool) -> Option<EntryName> {
+    let rest = key.strip_prefix(prefix)?;
+    let rest = if folder {
+        rest.strip_suffix('/')?
+    } else {
+        rest
+    };
+    EntryName::new(rest).ok()
+}
+
+/// A bucket in use.
+#[derive(Clone, Debug)]
+struct Bucket {
+    /// OpenDAL's operator for it.
+    operator: Operator,
+    /// Where its listings are asked for: `https://host/bucket` or
+    /// `https://bucket.host/`.
+    list_url: String,
+    region: String,
+}
+
+/// Keeps a listing to one entry per name. S3 can hold a file `x` and a
+/// folder `x/` side by side (some tools mark folders with an `x` object);
+/// ferge addresses entries by name, so the folder is shown and the file
+/// left out. Pages come in key order with a page's folders before its
+/// files, so a file is held back only until a later key shows that no
+/// folder of its name follows.
+#[derive(Debug, Default)]
+struct OneEntryPerName {
+    /// The names of the folders passed on.
+    folders: std::collections::HashSet<EntryName>,
+    /// Files held back, by the key a folder of their name would have.
+    held: std::collections::BTreeMap<String, Entry>,
+}
+
+impl OneEntryPerName {
+    /// Takes the entry for the object key `key`, and adds what can be
+    /// passed on to `out`.
+    fn push(&mut self, key: &str, entry: Entry, out: &mut Vec<Entry>) {
+        if entry.metadata.is_dir() {
+            if let Some(file) = self.held.remove(key) {
+                tracing::debug!(name = %file.name, "a file and a folder share a name; showing the folder");
+            }
+            self.folders.insert(entry.name.clone());
+            self.release_before(key, out);
+            out.push(entry);
+        } else if self.folders.contains(&entry.name) {
+            tracing::debug!(name = %entry.name, "a file and a folder share a name; showing the folder");
+        } else {
+            self.release_before(key, out);
+            self.held.insert(format!("{key}/"), entry);
+        }
+    }
+
+    /// Passes on the files no folder can shadow any more: those whose
+    /// folder would come before `key`.
+    fn release_before(&mut self, key: &str, out: &mut Vec<Entry>) {
+        let later = self.held.split_off(key);
+        out.extend(std::mem::replace(&mut self.held, later).into_values());
+    }
+
+    /// Passes on what is left at the end of the listing.
+    fn finish(&mut self, out: &mut Vec<Entry>) {
+        out.extend(std::mem::take(&mut self.held).into_values());
+    }
+}
+
 /// An upload. The object is made on the first write (or at the end, if
 /// nothing is written), with the modification time handed over before;
 /// files larger than a part go up in parts, several at a time.
 struct S3Writer {
     remote: S3Remote,
     operator: Operator,
+    /// The bucket's name.
+    bucket: String,
     key: String,
     path: RemotePath,
     replace: bool,
@@ -1086,19 +1459,71 @@ impl std::fmt::Debug for S3Writer {
 impl Drop for S3Writer {
     fn drop(&mut self) {
         // Abandoned before it finished: abort the upload, so that no parts
-        // are left behind (unseen, but stored and paid for).
-        if let Some(mut writer) = self.writer.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let path = self.path.clone();
-            runtime.spawn(async move {
-                if let Err(error) = writer.abort().await {
-                    tracing::debug!(%path, %error, "could not abort the S3 upload");
-                }
-            });
+        // are left behind (unseen, but stored and paid for). If that fails
+        // too (the connection is gone), it is tried again later.
+        let Some(mut writer) = self.writer.take() else {
+            return;
+        };
+        let abandoned = Abandoned {
+            server: self.remote.server(),
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            before: SystemTime::now(),
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(error) = writer.abort().await {
+                        tracing::debug!(key = %abandoned.key, %error, "could not abort the S3 upload");
+                        abandoned.remember();
+                    }
+                });
+            }
+            Err(_) => abandoned.remember(),
         }
     }
 }
+
+/// An upload that could not be aborted, to be aborted once the server can
+/// be reached again: the uploads of its key that began before it was
+/// given up. Kept for as long as ferge runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Abandoned {
+    /// [`S3Remote::server`].
+    server: String,
+    bucket: String,
+    key: String,
+    before: SystemTime,
+}
+
+static ABANDONED: std::sync::Mutex<Vec<Abandoned>> = std::sync::Mutex::new(Vec::new());
+
+impl Abandoned {
+    fn remember(self) {
+        ABANDONED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(self);
+    }
+
+    /// Takes the uploads of `key` in `bucket` abandoned on `server`.
+    fn take(server: &str, bucket: &str, key: &str) -> Vec<Self> {
+        let mut all = ABANDONED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mine, others) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|abandoned| {
+                abandoned.server == server && abandoned.bucket == bucket && abandoned.key == key
+            });
+        *all = others;
+        mine
+    }
+}
+
+/// How much later than given up an abandoned upload may say it began: the
+/// server's clock may be ahead a little.
+const CLOCK_SLACK: Duration = Duration::from_secs(60);
 
 #[async_trait]
 impl FileWriter for S3Writer {
@@ -1125,9 +1550,12 @@ impl FileWriter for S3Writer {
 
     async fn finish(mut self: Box<Self>) -> Result<u64> {
         let path = self.path.clone();
-        let writer = self.writer().await?;
-        let result = writer.close().await;
-        self.writer = None;
+        let result = self.writer().await?.close().await;
+        if result.is_ok() {
+            self.writer = None;
+        }
+        // Otherwise dropping the writer aborts the upload, so that no
+        // parts of it stay behind.
         match result {
             Ok(_) => Ok(self.written),
             Err(error) if self.conditional && is_not_implemented(&error) => {
@@ -1152,7 +1580,465 @@ impl FileWriter for S3Writer {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt as _;
+
     use super::*;
+
+    /// A server that answers every request with an endless body, and the
+    /// address it listens on.
+    async fn endless_server() -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    // `/error…` answers with a server error, the rest with
+                    // success; both without end.
+                    let status = if request[..read].windows(6).any(|part| part == b"/error") {
+                        "500 Internal Server Error"
+                    } else {
+                        "200 OK"
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n"
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk = format!("100000\r\n{}\r\n", "x".repeat(0x10_0000));
+                    // At most 64 MiB, so a test that fails ends.
+                    for _ in 0..64 {
+                        if socket.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn answers_cannot_fill_the_memory() {
+        let base = endless_server().await;
+        let options = S3Options::new(&S3Target::new("127.0.0.1").unwrap());
+        let client = http::client(None, &options).unwrap();
+        let ours = Http {
+            client: client.clone(),
+            base: base.clone(),
+            credentials: None,
+        };
+        let error = ours
+            .send(::http::Method::GET, "/", "us-east-1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("S3"), "{error}");
+
+        // What OpenDAL reads whole is bounded too; downloads are not.
+        let transport = Bounded(ReqwestTransport::new(client));
+        let request_to = |read: bool, target: &str| {
+            let mut request = ::http::Request::get(format!("{base}{target}"))
+                .body(opendal::Buffer::new())
+                .unwrap();
+            if read {
+                request
+                    .extensions_mut()
+                    .insert(opendal::raw::Operation::Read);
+            }
+            request
+        };
+        let request = |read: bool| request_to(read, "/b/k");
+        let mut listing = opendal::HttpTransport::fetch(&transport, request(false))
+            .await
+            .unwrap()
+            .into_body();
+        assert!(listing.to_buffer().await.is_err());
+        let mut download = opendal::HttpTransport::fetch(&transport, request(true))
+            .await
+            .unwrap()
+            .into_body();
+        assert_eq!(download.to_buffer().await.unwrap().len(), 64 * 0x10_0000);
+        // The error document of a download is read whole, so bounded.
+        let mut failed = opendal::HttpTransport::fetch(&transport, request_to(true, "/error"))
+            .await
+            .unwrap()
+            .into_body();
+        assert!(failed.to_buffer().await.is_err());
+    }
+
+    /// A plain HTTP server that answers each request with what `answer`
+    /// makes of its method, target and number (from 0), then closes the
+    /// connection. Returns its port, how many requests came, and the task.
+    async fn fake_server<F>(
+        answer: F,
+    ) -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, &str, usize) -> Vec<u8> + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(answer);
+        let counter = Arc::clone(&count);
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (answer, counter) = (Arc::clone(&answer), Arc::clone(&counter));
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 4096];
+                    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&request).into_owned();
+                    let mut words = line.split_whitespace();
+                    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let number = counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket.write_all(&answer(method, target, number)).await;
+                });
+            }
+        });
+        (port, count, task)
+    }
+
+    /// An answer with `body`.
+    fn ok(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// Connects anonymously over plain HTTP (allowed before) to `port`.
+    async fn fake_remote(port: u16, known: &std::path::Path) -> S3Remote {
+        std::fs::write(known, format!("127.0.0.1:{port} plaintext\n")).unwrap();
+        let mut target = S3Target::new("127.0.0.1").unwrap();
+        target.port = Some(port);
+        target.https = false;
+        let mut options = S3Options::new(&target);
+        options.tls_options = TlsOptions {
+            system: crate::tls::SystemTrust::Platform,
+            known: Some(crate::tls::KnownCertificates::at(known)),
+        };
+        S3Remote::connect(options, Arc::new(crate::interaction::NonInteractive))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn listings_that_never_end_are_stopped() {
+        // Empty pages, each with a new token.
+        let (port, _, _server) = fake_server(|method, _, number| {
+            if method == "HEAD" {
+                return ok("");
+            }
+            ok(&format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <NextContinuationToken>t{number}</NextContinuationToken></ListBucketResult>"
+            ))
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote(port, &dir.path().join("known")).await;
+        let folder = RemotePath::parse("/b/folder").unwrap();
+        let error = remote
+            .list(&folder)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("empty parts"), "{error}");
+
+        // Full pages without end: the listing stops when nobody reads it.
+        let (port, count, _server) = fake_server(|method, _, number| {
+            if method == "HEAD" {
+                return ok("");
+            }
+            ok(&format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <NextContinuationToken>t{number}</NextContinuationToken>\
+                 <Contents><Key>folder/f{number}</Key><Size>1</Size></Contents></ListBucketResult>"
+            ))
+        })
+        .await;
+        let remote = fake_remote(port, &dir.path().join("known2")).await;
+        let mut listing = remote.list(&folder);
+        assert!(listing.next().await.unwrap().is_ok());
+        drop(listing);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after_drop = count.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            count.load(Ordering::SeqCst) <= after_drop + 1,
+            "the listing went on after it was dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn uploads_that_could_not_be_aborted_are_aborted_later() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&requests);
+        let (port, _, _server) = fake_server(move |method, target, _| {
+            seen.lock().unwrap().push(format!("{method} {target}"));
+            if method == "GET" && target.contains("uploads") {
+                ok("<ListMultipartUploadsResult>\
+                    <Upload><Key>dir/a b</Key><UploadId>old+1</UploadId>\
+                    <Initiated>2020-01-01T00:00:00.000Z</Initiated></Upload>\
+                    <Upload><Key>dir/a b</Key><UploadId>new</UploadId>\
+                    <Initiated>2100-01-01T00:00:00.000Z</Initiated></Upload>\
+                    <Upload><Key>dir/a bc</Key><UploadId>other</UploadId>\
+                    <Initiated>2020-01-01T00:00:00.000Z</Initiated></Upload>\
+                    </ListMultipartUploadsResult>")
+            } else {
+                ok("")
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote(port, &dir.path().join("known")).await;
+        Abandoned {
+            server: remote.server(),
+            bucket: "b".into(),
+            key: "dir/a b".into(),
+            before: SystemTime::now(),
+        }
+        .remember();
+        // Writing another key leaves it be.
+        remote.abort_abandoned("b", "dir/other").await;
+        assert_eq!(requests.lock().unwrap().len(), 0);
+        remote.abort_abandoned("b", "dir/a b").await;
+        assert!(
+            Abandoned::take(&remote.server(), "b", "dir/a b").is_empty(),
+            "done"
+        );
+        let deletes: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.starts_with("DELETE"))
+            .cloned()
+            .collect();
+        // Only the upload of that key that began before it was given up.
+        assert_eq!(deletes, ["DELETE /b/dir/a%20b?uploadId=old%2B1"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_wins_over_a_file_of_its_name_and_old_servers_work() {
+        // `x` is a file and a folder (as AWS allows); listings say there is
+        // more but not where (as `ListObjects` version 1 does).
+        let (port, _, _server) = fake_server(|method, target, _| {
+            if method == "HEAD" && target == "/b/x" {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec()
+            } else if method == "HEAD" && target.starts_with("/b/") {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else if method == "HEAD" {
+                ok("")
+            } else if target.contains("prefix=x%2F") {
+                ok("<ListBucketResult><IsTruncated>true</IsTruncated>\
+                    <Contents><Key>x/inner</Key><Size>1</Size></Contents></ListBucketResult>")
+            } else {
+                ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote(port, &dir.path().join("known")).await;
+        let x = RemotePath::parse("/b/x").unwrap();
+        assert!(remote.stat(&x).await.unwrap().is_dir());
+        assert!(matches!(
+            remote.rename(&x, &RemotePath::parse("/b/y").unwrap()).await,
+            Err(Error::Unsupported(_))
+        ));
+        let missing = RemotePath::parse("/b/missing").unwrap();
+        assert!(matches!(
+            remote.stat(&missing).await,
+            Err(Error::NotFound { .. })
+        ));
+        // Listing it further is not possible, and says so.
+        let error = remote.list(&x).try_collect::<Vec<_>>().await.unwrap_err();
+        assert!(error.to_string().contains("goes on"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_key_counts_as_right_only_when_the_server_took_it() {
+        // Every signed bucket list is refused without a reason; the bucket
+        // answers with `head_status`.
+        let attempt = |head_status: &'static str| async move {
+            let (port, _, _server) = fake_server(move |method, _, _| {
+                let status = if method == "HEAD" {
+                    head_status
+                } else {
+                    "403 Forbidden"
+                };
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .into_bytes()
+            })
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let known = dir.path().join("known");
+            std::fs::write(&known, format!("127.0.0.1:{port} plaintext\n")).unwrap();
+            let mut target = S3Target::new("127.0.0.1").unwrap();
+            target.port = Some(port);
+            target.https = false;
+            target.access_key = Some("key".into());
+            target.path = Some(RemotePath::parse("/b").unwrap());
+            let mut options = S3Options::new(&target);
+            options.secret_key = Some(SecretString::from("secret"));
+            options.tls_options = TlsOptions {
+                system: crate::tls::SystemTrust::Platform,
+                known: Some(crate::tls::KnownCertificates::at(&known)),
+            };
+            S3Remote::connect(options, Arc::new(crate::interaction::NonInteractive)).await
+        };
+        assert!(attempt("200 OK").await.is_ok());
+        assert!(attempt("404 Not Found").await.is_ok());
+        assert!(
+            attempt("403 Forbidden")
+                .await
+                .unwrap_err()
+                .is_authentication()
+        );
+        // A proxy's page or a server error proves nothing.
+        match attempt("502 Bad Gateway").await {
+            Err(Error::Remote { message, .. }) => assert!(message.contains("502"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A server that answers like S3 for the object `/b/k`, but breaks off
+    /// its download after 1,000 of 10,000,000 bytes, and any listing at
+    /// once.
+    async fn breaking_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let (port, _, task) = fake_server(|method, target, _| {
+            if method == "HEAD" {
+                ok("")
+            } else if target.starts_with("/b/k") {
+                let mut answer = b"HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\n\
+                                   Connection: close\r\n\r\n"
+                    .to_vec();
+                answer.extend_from_slice(&[7; 1000]);
+                answer
+            } else {
+                Vec::new()
+            }
+        })
+        .await;
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn a_broken_connection_is_lost_not_failed() {
+        let (port, server) = breaking_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote(port, &dir.path().join("known")).await;
+        let object = RemotePath::parse("/b/k").unwrap();
+        let mut stream = remote.read_from(&object, 0).await.unwrap();
+        let mut received = 0;
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(chunk)) => received += chunk.len(),
+                Some(Err(error)) => break error,
+                None => panic!("the download cannot be complete"),
+            }
+        };
+        assert!(received < 10_000_000);
+        assert!(error.is_connection_lost(), "{error:?}");
+
+        let folder = RemotePath::parse("/b/folder").unwrap();
+        let error = remote
+            .list(&folder)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.is_connection_lost(), "{error:?}");
+
+        // The server is gone altogether.
+        server.abort();
+        let _ = server.await;
+        let error = remote
+            .list(&folder)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(error.is_connection_lost(), "{error:?}");
+    }
+
+    /// Keeps the URLs OpenDAL asks for and answers nothing.
+    #[derive(Clone, Debug, Default)]
+    struct Recording(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl opendal::HttpTransport for Recording {
+        fn fetch(
+            &self,
+            request: ::http::Request<opendal::Buffer>,
+        ) -> impl Future<Output = opendal::Result<::http::Response<opendal::HttpBody>>> + Send
+        {
+            self.0.lock().unwrap().push(request.uri().to_string());
+            std::future::ready(Err(opendal::Error::new(ErrorKind::Unexpected, "recorded")))
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_go_to_the_endpoint_even_if_it_starts_with_the_bucket() {
+        for (host, bucket, expected) in [
+            (
+                "files.example.org",
+                "files",
+                "https://files.example.org/files/k",
+            ),
+            ("s3.example.org", "files", "https://s3.example.org/files/k"),
+            (
+                "s3.eu-west-1.amazonaws.com",
+                "photos",
+                "https://photos.s3.eu-west-1.amazonaws.com/k",
+            ),
+        ] {
+            let opendal_host = endpoint::host_for_opendal(host, bucket).unwrap();
+            let mut builder = opendal::services::S3::default()
+                .bucket(bucket)
+                .root("/")
+                .endpoint(&endpoint::base_url(true, &opendal_host, 443))
+                .region("eu-west-1")
+                .disable_config_load()
+                .disable_ec2_metadata()
+                .skip_signature();
+            if endpoint::virtual_host(host, bucket) {
+                builder = builder.enable_virtual_host_style();
+            }
+            let operator = Operator::new(builder).unwrap();
+            let recording = Recording::default();
+            let context = operator
+                .base_context()
+                .with_http_transport(HttpTransporter::new(recording.clone()));
+            let operator = operator.with_context(context);
+            let _ = operator.stat("k").await;
+            let urls = recording.0.lock().unwrap().clone();
+            assert_eq!(urls, [expected], "{host} {bucket}");
+        }
+    }
+
+    #[test]
+    fn keys_opendal_would_change_are_refused() {
+        let path = RemotePath::parse("/b/x").unwrap();
+        for good in ["a", "a b", "dir/ leading", "dir/name.txt", "ü €"] {
+            assert_eq!(usable(&path, good).unwrap(), good);
+        }
+        for bad in ["trailing ", "tab\t", " leading", " leading/x", "a\n"] {
+            assert!(usable(&path, bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn paths_point_at_buckets_and_objects() {
@@ -1166,6 +2052,46 @@ mod tests {
                 key: "2024/a.jpg"
             }
         ));
+    }
+
+    #[test]
+    fn a_folder_hides_a_file_of_the_same_name() {
+        let entry = |name: &str, kind| Entry {
+            name: EntryName::new(name).unwrap(),
+            metadata: Metadata {
+                kind,
+                size: 0,
+                modified: None,
+                permissions: None,
+            },
+        };
+        let mut names = OneEntryPerName::default();
+        let mut out = Vec::new();
+        // A page: folders first, then files, each in key order.
+        names.push("p/x/", entry("x", EntryKind::Directory), &mut out);
+        names.push("p/a", entry("a", EntryKind::File), &mut out);
+        names.push("p/x", entry("x", EntryKind::File), &mut out);
+        names.push("p/x!", entry("x!", EntryKind::File), &mut out);
+        // The next page: `y/` comes after the file `y` of the page before.
+        names.push("p/y", entry("y", EntryKind::File), &mut out);
+        names.push("p/y/", entry("y", EntryKind::Directory), &mut out);
+        names.push("p/z", entry("z", EntryKind::File), &mut out);
+        names.finish(&mut out);
+        let mut shown: Vec<_> = out
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.kind()))
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(
+            shown,
+            [
+                ("a", EntryKind::File),
+                ("x", EntryKind::Directory),
+                ("x!", EntryKind::File),
+                ("y", EntryKind::Directory),
+                ("z", EntryKind::File),
+            ]
+        );
     }
 
     #[test]
@@ -1215,6 +2141,8 @@ mod tests {
             _ => panic!("the region is named"),
         }
         assert!(matches!(verdict(&answer(500, "")), Verdict::Failed));
+        assert!(matches!(verdict(&answer(403, "")), Verdict::Uncertain));
+        assert!(matches!(verdict(&answer(401, "")), Verdict::Rejected));
     }
 
     #[test]

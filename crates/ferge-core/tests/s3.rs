@@ -355,6 +355,15 @@ async fn streams_a_large_folder() {
         first_after < all_after / 4,
         "first rows after {first_after:?}, all after {all_after:?}"
     );
+    // A folder of 100,000 files is known as one from its first entry.
+    let started = Instant::now();
+    assert!(remote.stat(&path("/ferge/many")).await.unwrap().is_dir());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+
     // Listings show when an object was uploaded; the modification time
     // recorded with it shows for the file itself.
     let file = remote
@@ -513,17 +522,23 @@ async fn reads_writes_and_changes_files() {
     cleanup(&remote, &dir).await;
 }
 
-/// The multipart uploads in progress in `bucket`, asked of the server.
-async fn uploads_in_progress(bucket: &str) -> String {
+/// A signed request to the HTTPS server, past ferge and OpenDAL:
+/// `path_and_query` is percent-encoded already.
+async fn raw(method: http::Method, path_and_query: &str, body: &'static [u8]) -> (u16, String) {
     use reqsign_aws_v4::{RequestSigner, StaticCredentialProvider};
     use reqsign_core::{Context, Signer};
-    let url = format!("https://{}:{}/{bucket}?uploads", host(), tls_port());
+    let url = format!("https://{}:{}{path_and_query}", host(), tls_port());
     let signer = Signer::new(
         Context::new(),
         StaticCredentialProvider::new("ferge", SECRET),
         RequestSigner::new("s3", "eu-central-1"),
     );
-    let (mut parts, ()) = http::Request::get(&url).body(()).unwrap().into_parts();
+    let (mut parts, ()) = http::Request::builder()
+        .method(method)
+        .uri(&url)
+        .body(())
+        .unwrap()
+        .into_parts();
     signer.sign(&mut parts, None).await.unwrap();
     let client = reqwest::Client::builder()
         .tls_danger_accept_invalid_certs(true)
@@ -531,12 +546,18 @@ async fn uploads_in_progress(bucket: &str) -> String {
         .unwrap();
     let request = reqwest::Request::try_from(http::Request::from_parts(
         parts,
-        reqwest::Body::from(Bytes::new()),
+        reqwest::Body::from(Bytes::from_static(body)),
     ))
     .unwrap();
     let response = client.execute(request).await.unwrap();
-    assert!(response.status().is_success());
-    response.text().await.unwrap()
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+/// The multipart uploads in progress in `bucket`, asked of the server.
+async fn uploads_in_progress(bucket: &str) -> String {
+    let (status, text) = raw(http::Method::GET, &format!("/{bucket}?uploads"), b"").await;
+    assert_eq!(status, 200, "{text}");
+    text
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -662,4 +683,264 @@ async fn transfers_trees_up_and_down() {
         "the time recorded on S3 comes back"
     );
     cleanup(&remote, &up).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn names_with_any_characters_survive_every_operation() {
+    let (remote, _dir) = session().await;
+    let dir = scratch(&remote, "names").await;
+    let tricky = [
+        "100% ?#&+=;~,.txt",
+        "Ünïcödé ✓ €",
+        "-leading dash",
+        "back\\slash",
+        "spaces inside a name",
+        "a%2Fb",
+        "[brackets]{braces}(parens)",
+        "quote's \"double\"",
+        "*glob?",
+        "..dots..",
+    ];
+    for text in tricky {
+        let file = dir.join(&name(text));
+        let content = Bytes::copy_from_slice(text.as_bytes());
+        let mut writer = remote.open_writer(&file, 0).await.unwrap();
+        writer.write(content.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+        assert_eq!(read_all(&remote, &file, 0).await, content, "{text:?}");
+        let moved = dir.join(&name(&format!("{text} moved")));
+        remote.rename(&file, &moved).await.unwrap();
+        assert_eq!(read_all(&remote, &moved, 0).await, content, "{text:?}");
+        remote.rename(&moved, &file).await.unwrap();
+    }
+    let sub = dir.join(&name("folder ?#% ü"));
+    remote.mkdir(&sub).await.unwrap();
+    write(&remote, &sub.join(&name("inside")), b"x")
+        .await
+        .unwrap();
+    let mut expected: Vec<_> = tricky
+        .iter()
+        .map(|text| ((*text).to_owned(), EntryKind::File))
+        .chain([("folder ?#% ü".to_owned(), EntryKind::Directory)])
+        .collect();
+    expected.sort();
+    assert_eq!(names(&remote, &dir).await, expected);
+    assert_eq!(
+        names(&remote, &sub).await,
+        [("inside".to_owned(), EntryKind::File)]
+    );
+    cleanup(&remote, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn empty_files_shadowed_names_and_renaming_onto_itself() {
+    let (remote, _dir) = session().await;
+    let dir = scratch(&remote, "edges").await;
+
+    // A new, empty file (what "New file" makes).
+    let empty = dir.join(&name("empty"));
+    assert_eq!(
+        remote
+            .open_writer(&empty, 0)
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(remote.stat(&empty).await.unwrap().size, 0);
+    assert_eq!(read_all(&remote, &empty, 0).await, b"");
+
+    // A file and a folder of the same name are listed once. (MinIO keeps
+    // only the file; the unit tests cover services that keep both.)
+    let shadowed = dir.join(&name("dup"));
+    write(&remote, &shadowed, b"marker").await.unwrap();
+    let _ = write(&remote, &shadowed.join(&name("inner")), b"x").await;
+    let listed = names(&remote, &dir).await;
+    let mut unique: Vec<_> = listed.iter().map(|(name, _)| name.clone()).collect();
+    unique.dedup();
+    assert_eq!(unique, ["dup", "empty"], "{listed:?}");
+
+    // An object whose name ends in a space is listed as such, and never
+    // taken for the one without the space: ferge refuses to touch it.
+    let plain = dir.join(&name("trailing"));
+    let spaced = dir.join(&name("trailing "));
+    write(&remote, &plain, b"plain").await.unwrap();
+    let spaced_key = format!("{}%20", plain.as_str().replace(' ', "%20"));
+    assert_eq!(raw(http::Method::PUT, &spaced_key, b"spaced").await.0, 200);
+    let listed = names(&remote, &dir).await;
+    assert!(
+        listed.contains(&("trailing ".to_owned(), EntryKind::File)),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&("trailing".to_owned(), EntryKind::File)),
+        "{listed:?}"
+    );
+    assert!(matches!(
+        remote.read_from(&spaced, 0).await,
+        Err(Error::Remote { .. })
+    ));
+    assert!(matches!(
+        remote.stat(&spaced).await,
+        Err(Error::Remote { .. })
+    ));
+    assert!(write(&remote, &spaced, b"over").await.is_err());
+    assert!(remote.open_replacing_writer(&spaced).await.is_err());
+    assert!(remote.delete_file(&spaced).await.is_err());
+    assert!(remote.rename(&plain, &spaced).await.is_err());
+    assert_eq!(read_all(&remote, &plain, 0).await, b"plain", "untouched");
+    assert_eq!(raw(http::Method::DELETE, &spaced_key, b"").await.0, 204);
+    remote.delete_file(&plain).await.unwrap();
+
+    // Renaming onto itself loses nothing.
+    remote.rename_replace(&empty, &empty).await.unwrap();
+    remote.rename(&empty, &empty).await.unwrap();
+    assert_eq!(remote.stat(&empty).await.unwrap().size, 0);
+
+    // Reading beyond the end is an error, not data.
+    assert!(remote.read_from(&shadowed, 100).await.is_err());
+
+    remote.delete_file(&shadowed).await.unwrap();
+    let _ = remote.delete_file(&shadowed.join(&name("inner"))).await;
+    cleanup(&remote, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn a_wrong_region_in_the_address_is_corrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = S3Options {
+        secret_key: Some(SecretString::from(SECRET)),
+        region: Some("us-east-1".into()),
+        ..options(true, &dir.path().join("known"))
+    };
+    let remote = connect(options, &Scripted::new(&[])).await.unwrap();
+    assert_eq!(
+        read_all(&remote, &path("/ferge/tree/hello.txt"), 0)
+            .await
+            .len(),
+        34
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn a_paused_upload_leaves_no_parts_and_starts_again() {
+    let (remote, _dir) = session().await;
+    let s3: Arc<dyn Remote> = Arc::new(remote.clone());
+    let local: Arc<dyn Remote> = Arc::new(LocalRemote::new());
+    let from = tempfile::tempdir().unwrap();
+    let big: Vec<u8> = (0..120_000_000_u32)
+        .map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[1])
+        .collect();
+    std::fs::write(from.path().join("paused.bin"), &big).unwrap();
+    let up = scratch(&remote, "pause").await;
+
+    let (queue, _events) = TransferQueue::new(4);
+    let snapshot = |queue: &TransferQueue, id| {
+        queue
+            .snapshot()
+            .into_iter()
+            .find(|snapshot| snapshot.id == id)
+            .unwrap()
+    };
+    let id = queue.enqueue(
+        TransferRequest {
+            source: Arc::clone(&local),
+            items: vec![path(from.path().join("paused.bin").to_str().unwrap())],
+            target: Arc::clone(&s3),
+            target_dir: up.clone(),
+        },
+        Arc::new(FixedPolicy(ConflictAction::Skip)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while snapshot(&queue, id).bytes_done < 40_000_000 {
+        assert!(Instant::now() < deadline, "{:?}", snapshot(&queue, id));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    queue.pause(id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while snapshot(&queue, id).state != TransferState::Paused {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let uploads = uploads_in_progress("ferge-empty").await;
+        if !uploads.contains("paused.bin") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still in progress: {uploads}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let file = up.join(&name("paused.bin"));
+    assert!(matches!(
+        remote.stat(&file).await,
+        Err(Error::NotFound { .. })
+    ));
+
+    queue.resume(id);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let now = snapshot(&queue, id);
+        if now.state.is_settled() {
+            assert_eq!(now.state, TransferState::Completed, "{:?}", now.errors);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(read_all(&remote, &file, 0).await, big);
+    cleanup(&remote, &up).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the S3 test server (./testserver/up.sh)"]
+async fn a_new_file_never_hides_or_replaces_anything() {
+    let (remote, _dir) = session().await;
+    let dir = scratch(&remote, "never").await;
+
+    // A file of a folder's name would hide the folder.
+    let folder = dir.join(&name("x"));
+    write(&remote, &folder.join(&name("inner")), b"inner")
+        .await
+        .unwrap();
+    assert!(matches!(
+        write(&remote, &folder, b"file").await,
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert!(remote.open_replacing_writer(&folder).await.is_err());
+    assert_eq!(
+        names(&remote, &folder).await,
+        [("inner".to_owned(), EntryKind::File)]
+    );
+
+    // The target appears while a large upload is under way: the upload
+    // fails at the end, and leaves no parts behind.
+    let target = dir.join(&name("raced.bin"));
+    let mut writer = remote.open_writer(&target, 0).await.unwrap();
+    let chunk = Bytes::from(vec![5; 1 << 20]);
+    for _ in 0..20 {
+        writer.write(chunk.clone()).await.unwrap();
+    }
+    write(&remote, &target, b"first").await.unwrap();
+    assert!(matches!(
+        writer.finish().await,
+        Err(Error::AlreadyExists { .. })
+    ));
+    assert_eq!(read_all(&remote, &target, 0).await, b"first");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let uploads = uploads_in_progress("ferge-empty").await;
+        if !uploads.contains("raced.bin") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still in progress: {uploads}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    cleanup(&remote, &dir).await;
 }

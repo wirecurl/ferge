@@ -43,9 +43,27 @@ pub(super) fn is_aws(host: &str) -> bool {
 /// Whether requests to `bucket` at `host` address it as a virtual host
 /// (`bucket.s3.amazonaws.com`) rather than in the path. AWS wants virtual
 /// hosts; a bucket name with dots does not match its certificate there,
-/// so such buckets stay in the path, as everywhere else.
+/// and one with other than lower-case letters, digits and `-` is no host
+/// name, so such buckets stay in the path, as everywhere else.
 pub(super) fn virtual_host(host: &str, bucket: &str) -> bool {
-    is_aws(host) && !bucket.contains('.')
+    is_aws(host)
+        && bucket
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// `host` as OpenDAL is to be given it for `bucket`. OpenDAL removes
+/// `bucket.` from the start of an endpoint's host (taking it for a virtual
+/// host), which would send everything elsewhere: `files.example.org` with
+/// the bucket `files` would become `example.org`. Host names do not depend
+/// on case, OpenDAL compares with it, and the URL is made lower-case only
+/// afterwards, so a host of the other case passes unchanged. `None` if no
+/// case helps (a bucket of digits).
+pub(super) fn host_for_opendal(host: &str, bucket: &str) -> Option<String> {
+    let prefix = format!("{bucket}.");
+    [host.to_ascii_lowercase(), host.to_ascii_uppercase()]
+        .into_iter()
+        .find(|candidate| !candidate.starts_with(&prefix))
 }
 
 /// The endpoint for a bucket in `region` when the address names another
@@ -103,8 +121,22 @@ mod tests {
             "photos.example.org"
         ));
         assert!(!virtual_host("127.0.0.1", "photos"));
+        assert!(!virtual_host("s3.amazonaws.com", "Old_Bucket"));
         assert_eq!(aws_endpoint("us-east-1"), "s3.amazonaws.com");
         assert_eq!(aws_endpoint("eu-west-3"), "s3.eu-west-3.amazonaws.com");
+    }
+
+    #[test]
+    fn opendal_keeps_hosts_that_start_with_the_bucket() {
+        assert_eq!(
+            host_for_opendal("files.example.org", "files").as_deref(),
+            Some("FILES.EXAMPLE.ORG")
+        );
+        assert_eq!(
+            host_for_opendal("s3.example.org", "files").as_deref(),
+            Some("s3.example.org")
+        );
+        assert_eq!(host_for_opendal("123.example.org", "123"), None);
     }
 
     #[test]

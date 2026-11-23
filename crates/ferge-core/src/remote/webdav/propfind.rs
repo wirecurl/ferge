@@ -125,6 +125,11 @@ impl Multistatus {
         }
     }
 
+    /// How many elements are open.
+    pub(super) fn depth(&self) -> usize {
+        self.path.len()
+    }
+
     fn open(&mut self, element: Option<Element>) {
         if element == Some(Element::Response) && self.parent(0) == Some(Element::Multistatus) {
             self.response = Response::default();
@@ -244,6 +249,12 @@ pub(super) fn parse_all(xml: &[u8]) -> Result<Vec<Found>> {
             break;
         }
         found.extend(multistatus.event(&namespace, &event));
+        if multistatus.depth() > super::DEPTH_LIMIT {
+            return Err(Error::protocol(
+                "reading a WebDAV answer",
+                "it nests deeper than WebDAV does",
+            ));
+        }
         buffer.clear();
     }
     Ok(found)
@@ -316,6 +327,15 @@ mod tests {
             r#"<multistatus xmlns="DAV:"><response><href>{long}</href></response></multistatus>"#
         );
         assert_eq!(parse_all(xml.as_bytes()).unwrap(), []);
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let deep = format!(
+            r#"<multistatus xmlns="DAV:">{}"#,
+            "<a>".repeat(super::super::DEPTH_LIMIT + 1)
+        );
+        assert!(parse_all(deep.as_bytes()).is_err());
     }
 
     #[test]

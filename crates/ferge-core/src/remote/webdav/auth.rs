@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64ct::Encoding as _;
 use md5::Md5;
@@ -189,6 +190,8 @@ pub(super) struct Login {
     user: String,
     password: SecretString,
     method: Mutex<Method>,
+    /// Whether the server took it at least once.
+    verified: AtomicBool,
 }
 
 enum Method {
@@ -213,26 +216,28 @@ impl Login {
         password: SecretString,
         challenges: &[Challenge],
     ) -> Option<Self> {
-        let digest = challenges
-            .iter()
-            .filter(|challenge| challenge.scheme == "digest")
-            .filter_map(DigestState::from)
-            .max_by_key(|state| state.algorithm == Algorithm::Sha256);
-        let method = match digest {
-            Some(state) => Method::Digest(state),
-            None if challenges
-                .iter()
-                .any(|challenge| challenge.scheme == "basic") =>
-            {
-                Method::Basic
-            }
-            None => return None,
-        };
         Some(Self {
             user: user.to_owned(),
             password,
-            method: Mutex::new(method),
+            method: Mutex::new(method_for(challenges)?),
+            verified: AtomicBool::new(false),
         })
+    }
+
+    /// Whether ferge can answer one of `challenges`, so that asking for a
+    /// password is worth it.
+    pub(super) fn can_answer(challenges: &[Challenge]) -> bool {
+        method_for(challenges).is_some()
+    }
+
+    /// Notes that the server took it.
+    pub(super) fn mark_verified(&self) {
+        self.verified.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the server took it at least once.
+    pub(super) fn is_verified(&self) -> bool {
+        self.verified.load(Ordering::Relaxed)
     }
 
     /// The scheme in use, for logs.
@@ -300,6 +305,26 @@ impl Login {
             }
             None => false,
         }
+    }
+}
+
+/// How to answer `challenges`: Digest if one can be answered (with SHA-256
+/// rather than MD5), else Basic if offered.
+fn method_for(challenges: &[Challenge]) -> Option<Method> {
+    let digest = challenges
+        .iter()
+        .filter(|challenge| challenge.scheme == "digest")
+        .filter_map(DigestState::from)
+        .max_by_key(|state| state.algorithm == Algorithm::Sha256);
+    match digest {
+        Some(state) => Some(Method::Digest(state)),
+        None if challenges
+            .iter()
+            .any(|challenge| challenge.scheme == "basic") =>
+        {
+            Some(Method::Basic)
+        }
+        None => None,
     }
 }
 
@@ -454,6 +479,8 @@ mod tests {
         assert_eq!(basic.authorization("GET", "/"), "Basic dTpw");
         assert!(!basic.renew(&challenges));
         assert!(Login::new("u", SecretString::from("p"), &parse_challenges("Bearer")).is_none());
+        assert!(!Login::can_answer(&parse_challenges("Bearer, NTLM")));
+        assert!(Login::can_answer(&challenges));
         assert!(
             Login::new(
                 "u",

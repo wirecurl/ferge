@@ -98,16 +98,31 @@ pub struct WebDavRemote {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     options: WebDavOptions,
     client: reqwest::Client,
     /// `https://host:port`.
     base: String,
-    /// How requests are signed, if the server asked for a login.
-    login: Option<Login>,
+    /// How requests are signed, once the server asked for a login: when
+    /// connecting, or later where the start folder is open to anyone but
+    /// other places are not.
+    login: std::sync::RwLock<Option<Arc<Login>>>,
+    /// Held while a login is settled, so that one question is asked at a
+    /// time; whether the given password was tried.
+    asking: tokio::sync::Mutex<bool>,
+    interaction: Arc<dyn Interaction>,
     label: String,
     home: RemotePath,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inner")
+            .field("base", &self.base)
+            .field("label", &self.label)
+            .field("home", &self.home)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The most an answer may hold that is read whole (a `PROPFIND` of one
@@ -121,6 +136,14 @@ const BATCH: usize = 256;
 /// that long, and the XML reader would hold all of it.
 const RUN_LIMIT: usize = 1024 * 1024;
 
+/// The deepest a listing may nest its elements (a multistatus needs six):
+/// the XML reader holds the name of every element still open.
+const DEPTH_LIMIT: usize = 32;
+
+/// Requests a login or a renewed nonce may take at most, the password
+/// asked for three times.
+const ATTEMPTS: u32 = 4;
+
 impl WebDavRemote {
     /// Connects: settles TLS (asking about an untrusted certificate, or
     /// about plain HTTP), finds the start folder and logs in if the server
@@ -129,74 +152,153 @@ impl WebDavRemote {
         options: WebDavOptions,
         interaction: Arc<dyn Interaction>,
     ) -> Result<Self> {
-        let interaction = interaction.as_ref();
         let server = ServerId::new(&options.host, options.port());
         let base = base_url(options.https, &options.host, options.port());
         let home = options.start.clone().unwrap_or_else(RemotePath::root);
-        let probe_url = folder_url(&base, &home);
-        let (client, first) = if options.https {
-            let (found, _) = tls::establish(&server, &options.tls_options, interaction, |tls| {
-                let (options, probe_url) = (&options, &probe_url);
-                async move {
-                    let client = client(Some(&tls), options)?;
-                    // Any answer settles TLS; the login comes next.
-                    let answer = propfind(&client, probe_url, "0", None).await?;
-                    Ok((client, answer))
-                }
-            })
-            .await?;
-            found
+        let client = if options.https {
+            let probe_url = folder_url(&base, &home);
+            let (client, _) =
+                tls::establish(&server, &options.tls_options, interaction.as_ref(), |tls| {
+                    let (options, probe_url) = (&options, &probe_url);
+                    async move {
+                        let client = client(Some(&tls), options)?;
+                        // Any answer settles TLS; the login comes next.
+                        probe(&client, probe_url).await?;
+                        Ok(client)
+                    }
+                })
+                .await?;
+            client
         } else {
             tls::allow_plaintext(
                 &server,
                 "WebDAV",
                 "the address asks for plain HTTP (dav://)",
                 &options.tls_options,
-                interaction,
+                interaction.as_ref(),
             )
             .await?;
-            let client = client(None, &options)?;
-            let answer = propfind(&client, &probe_url, "0", None).await?;
-            (client, answer)
+            client(None, &options)?
         };
-        let (login, answer) = log_in(&client, &options, &probe_url, first, interaction).await?;
-        let found = check_answer(&answer, &home)?;
-        if !found.is_dir() {
+        let label = match &options.user {
+            Some(user) => format!("{user}@{}", options.host),
+            None => options.host.clone(),
+        };
+        let remote = Self {
+            inner: Arc::new(Inner {
+                options,
+                client,
+                base,
+                login: std::sync::RwLock::new(None),
+                asking: tokio::sync::Mutex::new(false),
+                interaction,
+                label,
+                home: home.clone(),
+            }),
+        };
+        // The start folder, logging in if the server asks.
+        if !remote.metadata(&home).await?.is_dir() {
             return Err(Error::Remote {
                 path: home,
                 message: "is not a folder".into(),
             });
         }
-        let label = match &options.user {
-            Some(user) if login.is_some() => format!("{user}@{}", options.host),
-            _ => options.host.clone(),
-        };
         tracing::info!(
-            remote = %label,
-            login = login.as_ref().map_or("none", Login::scheme),
+            remote = %remote.inner.label,
+            login = remote.login().as_deref().map_or("none", Login::scheme),
             "WebDAV connection ready"
         );
-        Ok(Self {
-            inner: Arc::new(Inner {
-                options,
-                client,
-                base,
-                login,
-                label,
-                home,
-            }),
-        })
+        Ok(remote)
     }
 
-    /// The account logged in; `None` if the server asked for no login.
+    /// The account logged in; `None` while the server asked for no login.
     pub fn account(&self) -> Option<Account> {
-        self.inner.login.as_ref()?;
+        self.login()?;
         self.inner.options.account()
     }
 
+    /// The login in use, if any.
+    fn login(&self) -> Option<Arc<Login>> {
+        self.inner
+            .login
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Settles a login after a request sent with `used` was refused with
+    /// `challenges`: renews a stale digest nonce, or logs in (with the
+    /// given password first, then asking), so that the request can be sent
+    /// again. Fails once that is no use.
+    async fn after_refusal(
+        &self,
+        used: Option<&Arc<Login>>,
+        challenges: &[auth::Challenge],
+        attempt: &mut u32,
+    ) -> Result<()> {
+        *attempt += 1;
+        if *attempt > ATTEMPTS {
+            return Err(self.refused());
+        }
+        if let Some(used) = used
+            && used.renew(challenges)
+        {
+            return Ok(());
+        }
+        let mut given_tried = self.inner.asking.lock().await;
+        let current = self.login();
+        if current.as_ref().map(Arc::as_ptr) != used.map(Arc::as_ptr) {
+            // Another request logged in meanwhile.
+            return Ok(());
+        }
+        // A login the server took before is refused here: this place is
+        // not for this user.
+        if used.is_some_and(|login| login.is_verified()) {
+            return Err(self.refused());
+        }
+        let options = &self.inner.options;
+        let Some(account) = options.account() else {
+            return Err(Error::Remote {
+                path: self.inner.home.clone(),
+                message: "the server asks for a login; put the user in the address (user@host)"
+                    .into(),
+            });
+        };
+        if !Login::can_answer(challenges) {
+            let offered: Vec<_> = challenges.iter().map(|c| c.scheme.as_str()).collect();
+            return Err(Error::Remote {
+                path: self.inner.home.clone(),
+                message: format!(
+                    "the server asks for a login ferge does not speak ({})",
+                    offered.join(", ")
+                ),
+            });
+        }
+        let password = match &options.password {
+            Some(given) if !*given_tried => {
+                *given_tried = true;
+                given.clone()
+            }
+            _ => self
+                .inner
+                .interaction
+                .password(&account, used.is_some())
+                .await
+                .ok_or_else(|| self.refused())?,
+        };
+        let login =
+            Login::new(&account.user, password, challenges).ok_or_else(|| self.refused())?;
+        *self
+            .inner
+            .login
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(login));
+        Ok(())
+    }
+
     /// Sends a request for `path` (a folder's URL ends in `/`), signed if
-    /// logged in. A digest nonce the server found stale is renewed and the
-    /// request sent once more.
+    /// logged in. Where the server asks for a login or a new nonce, it is
+    /// settled and the request sent again.
     async fn send(
         &self,
         method: &str,
@@ -212,12 +314,14 @@ impl WebDavRemote {
         };
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|error| Error::protocol("building a WebDAV request", error))?;
-        for attempt in 0..2 {
+        let mut attempt = 0;
+        loop {
+            let used = self.login();
             let mut request = self.inner.client.request(method.clone(), &url);
             for (name, value) in headers {
                 request = request.header(*name, value);
             }
-            if let Some(login) = &self.inner.login {
+            if let Some(login) = &used {
                 request = request.header(
                     http::header::AUTHORIZATION,
                     login.authorization(method.as_str(), uri_of(&url)),
@@ -230,17 +334,15 @@ impl WebDavRemote {
                 .map_err(|error| once_connected(transport_error(&self.inner.base, error)))?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 let challenges = auth::challenges(response.headers());
-                if attempt == 0
-                    && let Some(login) = &self.inner.login
-                    && login.renew(&challenges)
-                {
-                    continue;
-                }
-                return Err(self.refused());
+                self.after_refusal(used.as_ref(), &challenges, &mut attempt)
+                    .await?;
+                continue;
+            }
+            if let Some(login) = &used {
+                login.mark_verified();
             }
             return Ok(response);
         }
-        Err(self.refused())
     }
 
     /// The error for a request the server refused to let in.
@@ -459,10 +561,14 @@ impl Remote for WebDavRemote {
     }
 
     async fn delete_dir(&self, path: &RemotePath) -> Result<()> {
-        // `DELETE` takes a folder whole; ferge deletes only empty ones.
-        let mut entries = self.list(path);
-        while let Some(batch) = entries.next().await {
-            if !batch?.is_empty() {
+        // `DELETE` takes a folder whole; ferge deletes only empty ones. Every
+        // entry counts, also those ferge would not show.
+        let mut responses = Responses::open(self, path).await?;
+        while let Some(found) = responses.next().await? {
+            let itself = href_path(&found.href).is_some_and(|href| {
+                href.trim_end_matches('/') == path.as_str().trim_end_matches('/')
+            });
+            if !itself {
                 return Err(Error::Remote {
                     path: path.clone(),
                     message: "the folder is not empty".into(),
@@ -495,73 +601,115 @@ async fn list_into(
     path: &RemotePath,
     sender: &mpsc::Sender<Result<Vec<Entry>>>,
 ) -> Result<()> {
-    use quick_xml::events::Event;
-    use tokio::io::BufReader;
-    use tokio_util::io::StreamReader;
-
-    let response = remote
-        .send(
-            "PROPFIND",
-            path,
-            true,
-            &propfind_headers("1"),
-            Bytes::from_static(propfind::REQUEST.as_bytes()),
-        )
-        .await?;
-    if response.status().as_u16() != 207 {
-        return Err(status_error(&response, path));
-    }
-    let base = remote.inner.base.clone();
-    let mut run = 0_usize;
-    let body = response.bytes_stream().map(move |chunk| {
-        let chunk = chunk.map_err(|error| {
-            std::io::Error::other(once_connected(transport_error(&base, error)))
-        })?;
-        // Bytes since the last `<` or `>`: the XML reader would hold them.
-        if !track_run(&mut run, &chunk) {
-            return Err(std::io::Error::other(
-                "an element of the listing is too long",
-            ));
-        }
-        Ok(chunk)
-    });
-    let mut reader =
-        quick_xml::reader::NsReader::from_reader(BufReader::new(StreamReader::new(body)));
-    let mut multistatus = propfind::Multistatus::default();
+    let mut responses = Responses::open(remote, path).await?;
     let mut batch = Vec::with_capacity(BATCH);
     let mut total = 0_usize;
-    let mut buffer = Vec::new();
-    loop {
-        let (namespace, event) = reader
-            .read_resolved_event_into_async(&mut buffer)
-            .await
-            .map_err(|error| listing_error(path, &error))?;
-        if matches!(event, Event::Eof) {
-            break;
+    while let Some(found) = responses.next().await? {
+        let Some(name) = child_name(&found.href, path) else {
+            continue;
+        };
+        total += 1;
+        if total > LISTING_LIMIT {
+            return Err(too_many_entries(path));
         }
-        if let Some(found) = multistatus.event(&namespace, &event)
-            && let Some(name) = child_name(&found.href, path)
-        {
-            total += 1;
-            if total > LISTING_LIMIT {
-                return Err(too_many_entries(path));
-            }
-            batch.push(Entry {
-                name,
-                metadata: found.metadata,
-            });
-            if batch.len() >= BATCH {
-                let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
-                if sender.send(Ok(full)).await.is_err() {
-                    // The listing was dropped.
-                    return Ok(());
-                }
+        batch.push(Entry {
+            name,
+            metadata: found.metadata,
+        });
+        if batch.len() >= BATCH {
+            let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
+            if sender.send(Ok(full)).await.is_err() {
+                // The listing was dropped.
+                return Ok(());
             }
         }
-        buffer.clear();
     }
     let _ = sender.send(Ok(batch)).await;
     Ok(())
+}
+
+/// The responses of a `PROPFIND` of a folder with depth 1, read one at a
+/// time as the answer arrives.
+struct Responses {
+    reader: quick_xml::reader::NsReader<
+        tokio::io::BufReader<
+            tokio_util::io::StreamReader<
+                futures::stream::BoxStream<'static, std::io::Result<Bytes>>,
+                Bytes,
+            >,
+        >,
+    >,
+    multistatus: propfind::Multistatus,
+    buffer: Vec<u8>,
+    path: RemotePath,
+}
+
+impl Responses {
+    async fn open(remote: &WebDavRemote, path: &RemotePath) -> Result<Self> {
+        let response = remote
+            .send(
+                "PROPFIND",
+                path,
+                true,
+                &propfind_headers("1"),
+                Bytes::from_static(propfind::REQUEST.as_bytes()),
+            )
+            .await?;
+        if response.status().as_u16() != 207 {
+            return Err(status_error(&response, path));
+        }
+        let base = remote.inner.base.clone();
+        let mut run = 0_usize;
+        let body = response
+            .bytes_stream()
+            .map(move |chunk| {
+                let chunk = chunk.map_err(|error| {
+                    std::io::Error::other(once_connected(transport_error(&base, error)))
+                })?;
+                // Bytes since the last `<` or `>`: the XML reader would hold
+                // them.
+                if !track_run(&mut run, &chunk) {
+                    return Err(std::io::Error::other(
+                        "an element of the listing is too long",
+                    ));
+                }
+                Ok(chunk)
+            })
+            .boxed();
+        Ok(Self {
+            reader: quick_xml::reader::NsReader::from_reader(tokio::io::BufReader::new(
+                tokio_util::io::StreamReader::new(body),
+            )),
+            multistatus: propfind::Multistatus::default(),
+            buffer: Vec::new(),
+            path: path.clone(),
+        })
+    }
+
+    /// The next response; `None` at the end of the answer.
+    async fn next(&mut self) -> Result<Option<propfind::Found>> {
+        loop {
+            self.buffer.clear();
+            let (namespace, event) = self
+                .reader
+                .read_resolved_event_into_async(&mut self.buffer)
+                .await
+                .map_err(|error| listing_error(&self.path, &error))?;
+            if matches!(event, quick_xml::events::Event::Eof) {
+                return Ok(None);
+            }
+            let found = self.multistatus.event(&namespace, &event);
+            if self.multistatus.depth() > DEPTH_LIMIT {
+                return Err(Error::Remote {
+                    path: self.path.clone(),
+                    message: "the listing nests deeper than WebDAV does".into(),
+                });
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+    }
 }
 
 /// Carries `run`, the bytes since the last `<` or `>`, over `chunk`;
@@ -603,15 +751,21 @@ fn listing_error(path: &RemotePath, error: &quick_xml::Error) -> Error {
 }
 
 /// The name of the entry `href` names in a listing of `folder`; `None`
-/// for the folder itself and for names ferge cannot use.
+/// for the folder itself, for anything not right in it, and for names
+/// ferge cannot use. The `href` is split before it is decoded: `a%2Fb` is
+/// one name, which ferge cannot use, not a folder `a`.
 fn child_name(href: &str, folder: &RemotePath) -> Option<EntryName> {
-    let path = href_path(href)?;
-    let trimmed = path.trim_end_matches('/');
-    if trimmed == folder.as_str().trim_end_matches('/') {
+    let raw = href_raw_path(href)?.trim_end_matches('/');
+    let (parent, name) = raw.rsplit_once('/')?;
+    let (parent, name) = (percent_decode(parent)?, percent_decode(name)?);
+    if parent.trim_end_matches('/') != folder.as_str().trim_end_matches('/') {
+        tracing::debug!(
+            href,
+            "leaving out an entry of a WebDAV listing from elsewhere"
+        );
         return None;
     }
-    let name = trimmed.rsplit('/').next()?;
-    match EntryName::new(name) {
+    match EntryName::new(&name) {
         Ok(name) => Some(name),
         Err(error) => {
             tracing::debug!(href, %error, "leaving out an entry of a WebDAV listing");
@@ -620,15 +774,25 @@ fn child_name(href: &str, folder: &RemotePath) -> Option<EntryName> {
     }
 }
 
-/// The decoded path of an `href`, which may be a whole URL.
-fn href_path(href: &str) -> Option<String> {
+/// The path of an `href`, which may be a whole URL, still encoded.
+fn href_raw_path(href: &str) -> Option<&str> {
     let path = match href.split_once("://") {
         Some((_, rest)) => &rest[rest.find('/')?..],
         None => href,
     };
-    let path = path.split(['?', '#']).next()?;
-    let mut decoded = Vec::with_capacity(path.len());
-    let bytes = path.as_bytes();
+    path.split(['?', '#']).next()
+}
+
+/// The decoded path of an `href`.
+fn href_path(href: &str) -> Option<String> {
+    percent_decode(href_raw_path(href)?)
+}
+
+/// Decodes `%XX` escapes; `None` for broken ones or text that is not
+/// UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
@@ -673,13 +837,11 @@ fn client(tls: Option<&TlsClient>, options: &WebDavOptions) -> Result<reqwest::C
 #[derive(Debug)]
 struct Answer {
     status: u16,
-    headers: http::HeaderMap,
     body: Bytes,
 }
 
 async fn read_answer(mut response: reqwest::Response, base: &str) -> Result<Answer> {
     let status = response.status().as_u16();
-    let headers = response.headers().clone();
     let mut body = bytes::BytesMut::new();
     while let Some(chunk) = response
         .chunk()
@@ -696,37 +858,26 @@ async fn read_answer(mut response: reqwest::Response, base: &str) -> Result<Answ
     }
     Ok(Answer {
         status,
-        headers,
         body: body.freeze(),
     })
 }
 
-/// A `PROPFIND` of `url` with `depth`, read whole, signed with
-/// `authorization` if given.
-async fn propfind(
-    client: &reqwest::Client,
-    url: &str,
-    depth: &str,
-    authorization: Option<String>,
-) -> Result<Answer> {
-    let mut request = client
-        .request(
-            reqwest::Method::from_bytes(b"PROPFIND")
-                .map_err(|error| Error::protocol("PROPFIND", error))?,
-            url,
-        )
-        .header("Depth", depth)
-        .header(http::header::CONTENT_TYPE, "application/xml; charset=utf-8")
-        .body(propfind::REQUEST);
-    if let Some(authorization) = authorization {
-        request = request.header(http::header::AUTHORIZATION, authorization);
-    }
+/// A `PROPFIND` of `url` with depth 0 without a login: any answer at all
+/// tells that TLS works.
+async fn probe(client: &reqwest::Client, url: &str) -> Result<()> {
+    let method = reqwest::Method::from_bytes(b"PROPFIND")
+        .map_err(|error| Error::protocol("PROPFIND", error))?;
     let base = url.split('/').take(3).collect::<Vec<_>>().join("/");
-    let response = request
+    let response = client
+        .request(method, url)
+        .header("Depth", "0")
+        .header(http::header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(propfind::REQUEST)
         .send()
         .await
         .map_err(|error| transport_error(&base, error))?;
-    read_answer(response, &base).await
+    // The answer is not needed; reading it lets the connection be reused.
+    read_answer(response, &base).await.map(drop)
 }
 
 fn propfind_headers(depth: &str) -> [(&'static str, String); 2] {
@@ -737,69 +888,6 @@ fn propfind_headers(depth: &str) -> [(&'static str, String); 2] {
             "application/xml; charset=utf-8".to_owned(),
         ),
     ]
-}
-
-/// Logs in if the server asks for it (`first` is its answer to a request
-/// without a login): with the given password, then asking, three times
-/// at most. Returns the login and the server's answer to the request with
-/// it.
-async fn log_in(
-    client: &reqwest::Client,
-    options: &WebDavOptions,
-    url: &str,
-    first: Answer,
-    interaction: &dyn Interaction,
-) -> Result<(Option<Login>, Answer)> {
-    if first.status != 401 {
-        return Ok((None, first));
-    }
-    let Some(account) = options.account() else {
-        return Err(Error::Remote {
-            path: options.start.clone().unwrap_or_else(RemotePath::root),
-            message: "the server asks for a login; put the user in the address (user@host)".into(),
-        });
-    };
-    let failed = || Error::AuthenticationFailed {
-        user: account.user.clone(),
-        host: options.host.clone(),
-    };
-    let mut challenges = auth::challenges(&first.headers);
-    let mut password = options.password.clone();
-    let mut attempt = 0;
-    loop {
-        let secret = match password.take() {
-            Some(secret) => secret,
-            None => interaction
-                .password(&account, attempt > 0)
-                .await
-                .ok_or_else(failed)?,
-        };
-        let Some(login) = Login::new(&account.user, secret, &challenges) else {
-            let offered: Vec<_> = challenges.iter().map(|c| c.scheme.as_str()).collect();
-            return Err(Error::Remote {
-                path: options.start.clone().unwrap_or_else(RemotePath::root),
-                message: format!(
-                    "the server asks for a login ferge does not speak ({})",
-                    offered.join(", ")
-                ),
-            });
-        };
-        let answer = propfind(
-            client,
-            url,
-            "0",
-            Some(login.authorization("PROPFIND", uri_of(url))),
-        )
-        .await?;
-        if answer.status != 401 {
-            return Ok((Some(login), answer));
-        }
-        attempt += 1;
-        if attempt >= 3 {
-            return Err(failed());
-        }
-        challenges = auth::challenges(&answer.headers);
-    }
 }
 
 /// The metadata in a `PROPFIND` answer about `path`, or the error the
@@ -824,15 +912,19 @@ fn check_answer(answer: &Answer, path: &RemotePath) -> Result<Metadata> {
     }
     let found = propfind::parse_all(&answer.body)?;
     // The answer about `path` itself; with depth 0 there is only that one.
-    found
-        .into_iter()
-        .find(|found| {
-            href_path(&found.href).is_some_and(|href| {
-                href.trim_end_matches('/') == path.as_str().trim_end_matches('/')
-            })
-        })
-        .map(|found| found.metadata)
-        .ok_or_else(|| Error::NotFound { path: path.clone() })
+    // An answer naming it otherwise (a server that ignores case) still says
+    // something is there: never take that for nothing.
+    let itself = found.iter().position(|found| {
+        href_path(&found.href)
+            .is_some_and(|href| href.trim_end_matches('/') == path.as_str().trim_end_matches('/'))
+    });
+    match itself.or_else(|| (!found.is_empty()).then_some(0)) {
+        Some(index) => Ok(found[index].metadata.clone()),
+        None => Err(Error::Remote {
+            path: path.clone(),
+            message: "the server's answer names nothing".into(),
+        }),
+    }
 }
 
 /// The error for an unexpected answer about `path`.
@@ -940,7 +1032,156 @@ fn once_connected(error: Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
+    use crate::interaction::{HostKeyDecision, HostKeyPrompt, KeyboardPrompt};
+
+    /// Gives the password `p` and notes every question.
+    #[derive(Debug, Default)]
+    struct Asked(Mutex<Vec<bool>>);
+
+    #[async_trait]
+    impl Interaction for Asked {
+        async fn confirm_host_key(&self, _prompt: HostKeyPrompt) -> HostKeyDecision {
+            HostKeyDecision::Reject
+        }
+        async fn key_passphrase(
+            &self,
+            _key_file: &std::path::Path,
+            _retry: bool,
+        ) -> Option<SecretString> {
+            None
+        }
+        async fn password(&self, _account: &Account, retry: bool) -> Option<SecretString> {
+            self.0.lock().unwrap().push(retry);
+            Some(SecretString::from("p"))
+        }
+        async fn keyboard_interactive(
+            &self,
+            _account: &Account,
+            _name: &str,
+            _instructions: &str,
+            _prompts: &[KeyboardPrompt],
+        ) -> Option<Vec<SecretString>> {
+            None
+        }
+    }
+
+    /// A server that lets anyone read `/` but asks for a Basic login (`me`,
+    /// `p`) before writing: it answers a `PUT` without one at once, before
+    /// the body, as Apache does. Returns its port and the bodies it took.
+    async fn writes_need_a_login() -> (u16, Arc<Mutex<Vec<(String, usize)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let stored = Arc::clone(&taken);
+        let login = format!(
+            "Basic {}",
+            <base64ct::Base64 as base64ct::Encoding>::encode_string(b"me:p")
+        );
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (stored, login) = (Arc::clone(&stored), login.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let mut words = head.split_whitespace();
+                    let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let header = |name: &str| {
+                        head.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case(name)
+                                .then(|| value.trim().to_owned())
+                        })
+                    };
+                    let length: usize = header("content-length")
+                        .and_then(|length| length.parse().ok())
+                        .unwrap_or(0);
+                    let signed = header("authorization").as_deref() == Some(login.as_str());
+                    let answer = match (method, target, signed) {
+                        ("PROPFIND", "/", _) => {
+                            let body = r#"<multistatus xmlns="DAV:"><response><href>/</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response></multistatus>"#;
+                            format!(
+                                "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        ("PROPFIND", _, _) => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                        (_, _, false) => "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                        (_, target, true) => {
+                            let mut body = vec![0; length];
+                            if socket.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            stored.lock().unwrap().push((format!("{method} {target}"), length));
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                        }
+                    };
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    // Whatever is still on its way, as Apache reads it away.
+                    let mut rest = [0; 16384];
+                    while socket.read(&mut rest).await.unwrap_or(0) > 0 {}
+                });
+            }
+        });
+        (port, taken)
+    }
+
+    #[tokio::test]
+    async fn logs_in_when_writing_needs_it_and_sends_the_upload_again() {
+        let (port, taken) = writes_need_a_login().await;
+        let dir = tempfile::tempdir().unwrap();
+        let known = dir.path().join("known");
+        std::fs::write(&known, format!("127.0.0.1:{port} plaintext\n")).unwrap();
+        let mut target = WebDavTarget::new("127.0.0.1").unwrap();
+        target.port = Some(port);
+        target.https = false;
+        target.user = Some("me".into());
+        let mut options = WebDavOptions::new(&target);
+        options.tls_options = TlsOptions {
+            system: crate::tls::SystemTrust::Platform,
+            known: Some(crate::tls::KnownCertificates::at(&known)),
+        };
+        let asked = Arc::new(Asked::default());
+        let remote = WebDavRemote::connect(options, Arc::clone(&asked) as Arc<dyn Interaction>)
+            .await
+            .unwrap();
+        assert!(asked.0.lock().unwrap().is_empty(), "reading needs no login");
+        assert!(remote.account().is_none());
+
+        // The upload goes out without a login, is refused at once and sent
+        // again whole once the password is known.
+        let file = RemotePath::parse("/f").unwrap();
+        let mut writer = remote.open_writer(&file, 0).await.unwrap();
+        writer.expect_size(300_000);
+        for _ in 0..3 {
+            writer.write(Bytes::from(vec![7; 100_000])).await.unwrap();
+        }
+        assert_eq!(writer.finish().await.unwrap(), 300_000);
+        assert_eq!(*asked.0.lock().unwrap(), [false]);
+        assert_eq!(remote.account().unwrap().user, "me");
+        remote
+            .mkdir(&RemotePath::parse("/d").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(asked.0.lock().unwrap().len(), 1, "asked once");
+        assert_eq!(
+            *taken.lock().unwrap(),
+            [("PUT /f".to_owned(), 300_000), ("MKCOL /d/".to_owned(), 0)]
+        );
+    }
 
     #[test]
     fn names_come_from_hrefs_of_any_form() {
@@ -963,6 +1204,21 @@ mod tests {
         assert_eq!(child_name("/dav/a%20b/%FF", &folder), None, "not UTF-8");
         assert_eq!(child_name("/dav/a%20b/..", &folder), None);
         assert_eq!(child_name("/dav/a%20b/%2", &folder), None);
+        assert_eq!(
+            child_name("/dav/a%20b/c%2Fd", &folder),
+            None,
+            "one name, with a slash"
+        );
+        assert_eq!(
+            child_name("/elsewhere/secret", &folder),
+            None,
+            "not in the folder"
+        );
+        assert_eq!(
+            child_name("/many", &RemotePath::root()).map(|name| name.as_str().to_owned()),
+            Some("many".to_owned())
+        );
+        assert_eq!(child_name("/", &RemotePath::root()), None);
     }
 
     #[test]

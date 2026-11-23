@@ -116,16 +116,21 @@ fn lock() -> std::sync::MutexGuard<'static, Record> {
 /// writes the file afterwards if `change` says it changed something.
 fn with_record<T>(change: impl FnOnce(&mut Vec<Upload>) -> (T, bool)) -> T {
     let mut record = lock();
+    // Uploads noted before the file was named go into it, too.
+    let mut merged = false;
     if !record.loaded {
         record.loaded = true;
         if let Some(file) = record.file.clone() {
+            merged = !record.uploads.is_empty();
             let mut known = read(&file);
             known.retain(|upload| !record.uploads.contains(upload));
             record.uploads.extend(known);
         }
     }
     let (value, changed) = change(&mut record.uploads);
-    if changed && let Some(file) = &record.file {
+    if (changed || merged)
+        && let Some(file) = &record.file
+    {
         write(file, &record.uploads);
     }
     value

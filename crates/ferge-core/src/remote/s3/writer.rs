@@ -245,6 +245,22 @@ impl S3Writer {
                     .ok_or(Error::Disconnected)
             })
             .collect::<Result<_>>()?;
+        if !self.replace {
+            // A large file takes a while: what appeared meanwhile must not
+            // be replaced, also where the server ignores `If-None-Match`.
+            let (file, folder) = futures::join!(
+                self.remote
+                    .ensure_absent(&self.path, &self.bucket, &self.key),
+                self.remote
+                    .folder_exists(&self.path, &self.bucket, &self.key)
+            );
+            file?;
+            if folder? {
+                return Err(Error::AlreadyExists {
+                    path: self.path.clone(),
+                });
+            }
+        }
         let object = self.object();
         let new_only = self.new_only();
         match object.complete(id, &parts, new_only).await? {

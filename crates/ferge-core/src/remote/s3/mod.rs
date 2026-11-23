@@ -758,7 +758,7 @@ impl S3Remote {
             .await;
         if result.is_err() && self.source_changed(&bucket, source, etag).await {
             // A part refused for its condition: the source changed.
-            result = Err(changed_meanwhile(from));
+            result = Err(replaced_while_copied(from));
         }
         if result.is_err()
             && let Err(error) = abort_fully(&object, &id).await
@@ -898,16 +898,19 @@ impl S3Remote {
         }
         match outcome {
             multipart::Completion::Done => Ok(etag),
-            _ if self.source_changed(&handle, source, &etag).await => Err(changed_meanwhile(from)),
+            _ if self.source_changed(&handle, source, &etag).await => {
+                Err(replaced_while_copied(from))
+            }
             _ => Err(Error::AlreadyExists { path: to.clone() }),
         }
     }
 
-    /// Whether `source` is no longer the version with `etag`.
+    /// Whether `source` is seen to be another version than `etag` now (not
+    /// if it cannot be looked at: the copy's own error then says why).
     async fn source_changed(&self, bucket: &Bucket, source: &str, etag: &str) -> bool {
         match bucket.operator.stat(source).await {
             Ok(now) => now.etag() != Some(etag),
-            Err(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -932,6 +935,15 @@ impl S3Remote {
             Err(error) if error.kind() == ErrorKind::ConditionNotMatch => {
                 Err(changed_meanwhile(from))
             }
+            // A server that does not take the condition: it was checked
+            // just before.
+            Err(error) if is_not_implemented(&error) || is_bad_request(&error) => {
+                tracing::debug!(path = %from, %error, "the server does not take If-Match on deletes");
+                operator
+                    .delete(key)
+                    .await
+                    .map_err(|error| object_error(from, &error))
+            }
             Err(error) => Err(object_error(from, &error)),
         }
     }
@@ -947,7 +959,17 @@ fn copy_source(bucket: &str, key: &str) -> String {
     format!("/{}/{key}", encode_segment(bucket))
 }
 
-/// The error for a file that was replaced while it was renamed.
+/// The error for a file that was replaced while it was copied to its new
+/// name: the copy was given up.
+fn replaced_while_copied(path: &RemotePath) -> Error {
+    Error::Remote {
+        path: path.clone(),
+        message: "was replaced while it was renamed; it stays as it is".into(),
+    }
+}
+
+/// The error for a file that was replaced after it was copied to its new
+/// name, which has the earlier version.
 fn changed_meanwhile(path: &RemotePath) -> Error {
     Error::Remote {
         path: path.clone(),
@@ -964,8 +986,10 @@ async fn abort_fully(object: &multipart::Object, id: &str) -> Result<()> {
     for _ in 0..3 {
         object.abort(id).await?;
         match object.parts(id).await {
-            Ok(None) => return Ok(()),
-            Ok(Some(_)) | Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(500)).await,
+            // Gone, or not to be looked at (a key may abort uploads without
+            // being allowed to list their parts).
+            Ok(None) | Err(_) => return Ok(()),
         }
     }
     object.abort(id).await
@@ -1246,6 +1270,15 @@ fn format_mtime(time: SystemTime) -> Option<String> {
 fn is_not_implemented(error: &opendal::Error) -> bool {
     error.kind() == ErrorKind::Unsupported
         || s3_field(error, "code").as_deref() == Some("NotImplemented")
+}
+
+/// Whether the server found the request malformed (as some do with a
+/// header they do not know).
+fn is_bad_request(error: &opendal::Error) -> bool {
+    matches!(
+        s3_field(error, "code").as_deref(),
+        Some("InvalidArgument" | "InvalidRequest")
+    )
 }
 
 /// An OpenDAL error of an operation on `path`.
@@ -1902,6 +1935,15 @@ mod tests {
 
     /// Connects anonymously over plain HTTP (allowed before) to `port`.
     async fn fake_remote(port: u16, known: &std::path::Path) -> S3Remote {
+        fake_remote_with(port, known, |_| {}).await
+    }
+
+    /// [`fake_remote`] with options changed by `change`.
+    async fn fake_remote_with(
+        port: u16,
+        known: &std::path::Path,
+        change: impl FnOnce(&mut S3Options),
+    ) -> S3Remote {
         std::fs::write(known, format!("127.0.0.1:{port} plaintext\n")).unwrap();
         let mut target = S3Target::new("127.0.0.1").unwrap();
         target.port = Some(port);
@@ -1911,6 +1953,7 @@ mod tests {
             system: crate::tls::SystemTrust::Platform,
             known: Some(crate::tls::KnownCertificates::at(known)),
         };
+        change(&mut options);
         S3Remote::connect(options, Arc::new(crate::interaction::NonInteractive))
             .await
             .unwrap()
@@ -2045,6 +2088,63 @@ mod tests {
         assert!(remote.open_replacing_writer(&x).await.is_ok());
         let y = RemotePath::parse("/b/y").unwrap();
         assert!(remote.open_writer(&y, 0).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_during_a_large_upload_is_not_replaced() {
+        // `late` appears once the first part arrived; the server would
+        // complete the upload regardless.
+        let appeared = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (flag, seen) = (Arc::clone(&appeared), Arc::clone(&requests));
+        let (port, _, _server) = fake_server(move |method, target, _| {
+            seen.lock().unwrap().push(format!("{method} {target}"));
+            let missing =
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            if method == "POST" && target.contains("uploads") && !target.contains("uploadId") {
+                ok("<InitiateMultipartUploadResult><UploadId>u1</UploadId>\
+                    </InitiateMultipartUploadResult>")
+            } else if method == "PUT" && target.contains("partNumber=") {
+                flag.store(true, Ordering::SeqCst);
+                b"HTTP/1.1 200 OK\r\nETag: \"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            } else if method == "HEAD" && target == "/b/late" && flag.load(Ordering::SeqCst) {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n".to_vec()
+            } else if (method == "HEAD" && target.starts_with("/b/"))
+                || (method == "GET" && target.contains("uploadId="))
+            {
+                missing.to_vec()
+            } else if method == "GET" {
+                ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+            } else if method == "DELETE" {
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                ok("")
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let remote = fake_remote_with(port, &dir.path().join("known"), |options| {
+            options.part_size = 4;
+        })
+        .await;
+        let late = RemotePath::parse("/b/late").unwrap();
+        let mut writer = remote.open_writer(&late, 0).await.unwrap();
+        writer
+            .write(Bytes::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            writer.finish().await,
+            Err(Error::AlreadyExists { .. })
+        ));
+        let requests = requests.lock().unwrap();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.starts_with("POST /b/late?uploadId=")),
+            "not completed: {requests:?}"
+        );
     }
 
     #[tokio::test]

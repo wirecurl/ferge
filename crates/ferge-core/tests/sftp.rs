@@ -5,6 +5,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+#[path = "common/sync_round.rs"]
+mod sync_round;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -829,4 +832,31 @@ async fn working_as_root_fails_clearly() {
         .await
         .expect_err("cancelled");
     assert!(error.is_cancelled(), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the test server (./testserver/up.sh)"]
+async fn sync_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = connect(
+        key_options(&dir.path().join("known_hosts")),
+        Arc::new(Scripted::accepting()),
+    )
+    .await
+    .expect("connect");
+    let unique = format!(
+        "sync-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let scratch = remote.home_dir().await.unwrap().join(&name(&unique));
+    remote.mkdir(&scratch).await.expect("mkdir");
+    let shared: Arc<dyn Remote> = Arc::new(remote.clone());
+    sync_round::round_trip(Arc::clone(&shared), &scratch).await;
+    ferge_core::ops::delete(shared.as_ref(), &[(scratch, EntryKind::Directory)], &|_| {})
+        .await
+        .unwrap();
 }

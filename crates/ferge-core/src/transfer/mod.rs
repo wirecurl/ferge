@@ -364,7 +364,7 @@ impl TransferQueue {
         request: TransferRequest,
         resolver: Arc<dyn ConflictResolver>,
     ) -> TransferId {
-        self.enqueue_with(request, resolver, Mode::Copy)
+        self.enqueue_with(request, resolver, Mode::Copy, None)
     }
 
     /// Starts moving `item` on `remote` to `name` in its folder, file by
@@ -392,7 +392,67 @@ impl TransferQueue {
             target: remote,
             target_dir,
         };
-        Ok(self.enqueue_with(request, resolver, Mode::Move { name }))
+        Ok(self.enqueue_with(request, resolver, Mode::Move { name }, None))
+    }
+
+    /// Does what `preview` showed: copies from `source` to `target` and,
+    /// when mirroring and every copy went well, deletes in `target`. The
+    /// comparison is not made again. Must be called within a tokio runtime.
+    pub fn enqueue_sync(
+        &self,
+        source: Arc<dyn Remote>,
+        target: Arc<dyn Remote>,
+        preview: &crate::sync::SyncPreview,
+        resolver: Arc<dyn ConflictResolver>,
+    ) -> crate::Result<TransferId> {
+        use crate::sync::SyncAction;
+        let mut plan = plan::Plan::default();
+        for folder in &preview.folders {
+            plan.dirs.push(preview.target_path(folder)?);
+        }
+        let mut deletions = Vec::new();
+        for item in &preview.items {
+            match (item.action, &item.source, &item.target) {
+                (action, Some(metadata), _) if action.copies() => {
+                    let destination = preview.target_path(&item.relative)?;
+                    let file = plan::PlannedFile::new(
+                        preview.source_path(&item.relative)?,
+                        destination.clone(),
+                        metadata.size,
+                        metadata.modified,
+                    );
+                    // Decided in the preview: nothing to ask.
+                    lock(&file.state).destination = Some((destination, action != SyncAction::New));
+                    plan.files.push(file);
+                }
+                (SyncAction::Delete, _, Some(metadata)) => deletions.push(Deletion {
+                    path: preview.target_path(&item.relative)?,
+                    folder: item.kind == crate::entry::EntryKind::Directory,
+                    size: metadata.size,
+                    modified: metadata.modified,
+                }),
+                _ => {}
+            }
+        }
+        // Files before folders, the deepest folders first.
+        deletions.sort_by_key(|deletion| {
+            (
+                deletion.folder,
+                std::cmp::Reverse(deletion.path.as_str().matches('/').count()),
+            )
+        });
+        let request = TransferRequest {
+            source,
+            items: vec![preview.source_dir.clone()],
+            target,
+            target_dir: preview.target_dir.clone(),
+        };
+        Ok(self.enqueue_with(
+            request,
+            resolver,
+            Mode::Sync { deletions },
+            Some(Arc::new(plan)),
+        ))
     }
 
     fn enqueue_with(
@@ -400,11 +460,15 @@ impl TransferQueue {
         request: TransferRequest,
         resolver: Arc<dyn ConflictResolver>,
         mode: Mode,
+        plan: Option<Arc<plan::Plan>>,
     ) -> TransferId {
         let id = TransferId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let title = match (&mode, request.items.as_slice()) {
             (Mode::Move { name }, [single]) => {
                 format!("{} → {name}", single.file_name().unwrap_or("/"))
+            }
+            (Mode::Sync { .. }, [single]) => {
+                format!("Sync {}", single.file_name().unwrap_or("/"))
             }
             (_, [single]) => single.file_name().unwrap_or("/").to_owned(),
             (_, items) => format!("{} items", items.len()),
@@ -427,6 +491,22 @@ impl TransferQueue {
             ),
             None => Trace::disabled(),
         };
+        // A plan made ahead (a sync's): no listing, its totals known.
+        let progress = Progress::default();
+        let mut control = Control::new();
+        if let Some(plan) = plan {
+            let deletions = match &mode {
+                Mode::Sync { deletions } => deletions.len() as u64,
+                _ => 0,
+            };
+            progress
+                .files_total
+                .store(plan.files.len() as u64 + deletions, Ordering::Relaxed);
+            progress
+                .bytes_total
+                .store(plan.total_bytes(), Ordering::Relaxed);
+            control.plan = Some(plan);
+        }
         let transfer = Arc::new(Transfer {
             id,
             title,
@@ -446,8 +526,8 @@ impl TransferQueue {
             target_dir: request.target_dir,
             items: request.items,
             resolver,
-            progress: Progress::default(),
-            control: Mutex::new(Control::new()),
+            progress,
+            control: Mutex::new(control),
             conflicts: tokio::sync::Mutex::new(Remembered::default()),
             attached: Mutex::new(None),
         });
@@ -837,6 +917,8 @@ struct Control {
     lost_connection: bool,
     /// The key under which the transfer is saved.
     saved_key: Option<String>,
+    /// The deletions of a sync that are done (deleted, or kept and told).
+    deletions_done: usize,
 }
 
 impl Control {
@@ -857,6 +939,7 @@ impl Control {
             offline: false,
             lost_connection: false,
             saved_key: None,
+            deletions_done: 0,
         }
     }
 
@@ -885,6 +968,18 @@ enum Mode {
     /// file by file, and removes the folders it emptied: a folder rename
     /// where the server cannot rename folders (S3).
     Move { name: EntryName },
+    /// Does what a sync preview showed: copies (planned ahead, with their
+    /// replacements decided) and, once they all went well, `deletions`.
+    Sync { deletions: Vec<Deletion> },
+}
+
+/// Something a sync deletes in the target, as the preview saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Deletion {
+    path: RemotePath,
+    folder: bool,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug)]
@@ -1389,7 +1484,79 @@ impl Transfer {
                 self.trace_phase("copy", started);
             }
         }
+        if let Mode::Sync { deletions } = &self.mode {
+            self.delete_for_sync(deletions).await;
+        }
         Ok(())
+    }
+
+    /// Deletes what a mirroring sync found only in the target, once every
+    /// copy went well, and only what is as the preview saw it.
+    async fn delete_for_sync(&self, deletions: &[Deletion]) {
+        if deletions.is_empty() || self.control().stop.is_some() {
+            return;
+        }
+        if self.progress.files_failed.load(Ordering::Relaxed) > 0 {
+            self.control()
+                .record_error("nothing was deleted, as not every file could be copied".into());
+            return;
+        }
+        let target = self.target();
+        let done = self.control().deletions_done;
+        let started = std::time::Instant::now();
+        // Each folder is listed again, once: a file is checked against what
+        // its listing says now, as the comparison saw it in one (an S3
+        // listing tells when a file was uploaded, a `stat` its own time).
+        let mut listed: HashMap<
+            RemotePath,
+            crate::Result<HashMap<String, crate::entry::Metadata>>,
+        > = HashMap::new();
+        for (index, deletion) in deletions.iter().enumerate().skip(done) {
+            if self.control().stop.is_some() {
+                return;
+            }
+            self.control().current = deletion.path.file_name().map(str::to_owned);
+            let outcome = if deletion.folder {
+                match target.delete_dir(&deletion.path).await {
+                    Ok(()) | Err(crate::Error::NotFound { .. }) => Ok(()),
+                    Err(error) => Err(describe(&deletion.path, &error)),
+                }
+            } else {
+                let parent = deletion.path.parent().unwrap_or_else(RemotePath::root);
+                if !listed.contains_key(&parent) {
+                    let listing = list_folder(target.as_ref(), &parent).await;
+                    listed.insert(parent.clone(), listing);
+                }
+                let name = deletion.path.file_name().unwrap_or_default();
+                match listed
+                    .get(&parent)
+                    .map(|listing| listing.as_ref().map(|names| names.get(name)))
+                {
+                    Some(Ok(Some(now))) if is_as_seen(deletion, now) => target
+                        .delete_file(&deletion.path)
+                        .await
+                        .map_err(|error| describe(&deletion.path, &error)),
+                    // Gone already: nothing to do.
+                    Some(Ok(None)) | None => Ok(()),
+                    Some(Ok(Some(_))) => Err(format!(
+                        "{}: changed since the comparison, kept",
+                        deletion.path
+                    )),
+                    Some(Err(error)) => Err(describe(&parent, error)),
+                }
+            };
+            match outcome {
+                Ok(()) => {
+                    self.progress.files_done.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    self.progress.files_failed.fetch_add(1, Ordering::Relaxed);
+                    self.control().record_error(error);
+                }
+            }
+            self.control().deletions_done = index + 1;
+        }
+        self.trace_phase("delete", started);
     }
 
     /// Moves the files of `plan` on the server (renaming each), then removes
@@ -1495,6 +1662,36 @@ fn server_of(remote: &dyn Remote) -> Option<Destination> {
 }
 
 /// `error`, prefixed with `path` unless the message names it already.
+/// The entries of `folder` by name.
+async fn list_folder(
+    remote: &dyn Remote,
+    folder: &RemotePath,
+) -> crate::Result<HashMap<String, crate::entry::Metadata>> {
+    use futures::StreamExt as _;
+    let mut names = HashMap::new();
+    let mut listing = remote.list(folder);
+    while let Some(chunk) = listing.next().await {
+        for entry in chunk? {
+            names.insert(entry.name.as_str().to_owned(), entry.metadata);
+        }
+    }
+    Ok(names)
+}
+
+/// Whether a file to delete is, in its folder's listing, still a file of
+/// the size and time the comparison saw there.
+fn is_as_seen(deletion: &Deletion, now: &crate::entry::Metadata) -> bool {
+    let same_time = match (deletion.modified, now.modified) {
+        (Some(seen), Some(now)) => match now.duration_since(seen) {
+            Ok(apart) => apart <= crate::sync::TOLERANCE,
+            Err(earlier) => earlier.duration() <= crate::sync::TOLERANCE,
+        },
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    now.kind == crate::entry::EntryKind::File && now.size == deletion.size && same_time
+}
+
 fn describe(path: &RemotePath, error: &crate::Error) -> String {
     let message = error.to_string();
     if message.contains(path.as_str()) {

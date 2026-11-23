@@ -7,6 +7,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+#[path = "common/sync_round.rs"]
+mod sync_round;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -696,4 +699,24 @@ async fn transfers_trees_up_and_down(server: Server) {
         b"alpha"
     );
     cleanup(&remote, &up).await;
+}
+
+async fn sync_round_trip(server: Server) {
+    let (remote, _dir) = session(server).await;
+    let dir = scratch(&remote, "sync").await;
+    let shared: Arc<dyn Remote> = Arc::new(remote.clone());
+    sync_round::round_trip(Arc::clone(&shared), &dir).await;
+    cleanup(&remote, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the FTP test server (./testserver/up.sh)"]
+async fn sync_round_trip_vsftpd() {
+    sync_round_trip(Server::Vsftpd).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the FTP test server (./testserver/up.sh)"]
+async fn sync_round_trip_proftpd() {
+    sync_round_trip(Server::Proftpd).await;
 }

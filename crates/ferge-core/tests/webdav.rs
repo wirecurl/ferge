@@ -6,6 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+#[path = "common/sync_round.rs"]
+mod sync_round;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -700,4 +703,13 @@ async fn transfers_trees_up_and_down() {
     );
     assert!(back.path().join("project/empty").is_dir());
     cleanup(&remote, &up).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the WebDAV test server (./testserver/up.sh)"]
+async fn sync_round_trip() {
+    let (remote, _dir) = session(false).await;
+    let dir = scratch(&remote, "sync").await;
+    sync_round::round_trip(Arc::new(remote.clone()), &dir).await;
+    cleanup(&remote, &dir).await;
 }

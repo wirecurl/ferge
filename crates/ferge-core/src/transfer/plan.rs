@@ -46,7 +46,7 @@ pub(super) struct PlannedFile {
 }
 
 impl PlannedFile {
-    fn new(
+    pub(super) fn new(
         source: RemotePath,
         target: RemotePath,
         size: u64,
@@ -412,7 +412,7 @@ pub(super) async fn top_level_targets(
     for item in &transfer.items {
         let name = match &transfer.mode {
             super::Mode::Move { name } => name.clone(),
-            super::Mode::Copy => item
+            super::Mode::Copy | super::Mode::Sync { .. } => item
                 .file_name()
                 .and_then(|name| EntryName::new(name).ok())
                 .ok_or_else(|| Error::InvalidPath(item.as_str().into()))?,

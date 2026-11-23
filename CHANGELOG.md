@@ -34,7 +34,7 @@ All notable changes to ferge are listed here. The format follows
   names begin or end with spaces are listed but left alone, rather than mistaken for others.
 - Quick Connect and the favorite editor offer SFTP, FTP, FTPS and S3, with an endpoint, access
   key, secret key, bucket and region for S3; an address typed with a scheme picks the protocol
-  itself, and an `https://` endpoint URL works for S3.
+  as it is typed, so that the fields fit, and an `https://` endpoint URL works for S3.
 
 ### Fixed
 

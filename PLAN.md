@@ -165,7 +165,7 @@ S3 ist ebenfalls da: `opendal` (Dienst `s3`) über reqwest mit ferges rustls-Kon
 - Endpunkte für AWS, R2, B2 und MinIO; Region aus der Adresse oder vom Server ermittelt. Pfad-Stil, für AWS virtuelle Hosts.
 - `/` zeigt die Buckets (`ListBuckets`, falls der Schlüssel das darf; sonst muss der Bucket in der Adresse stehen), darunter Präfixe als Ordner. Listings kommen seitenweise (1000 Einträge) und damit gestreamt.
 - Ordner anlegen legt ein leeres `prefix/`-Objekt an, Löschen eines Ordners entfernt es. Umbenennen ist serverseitiges Kopieren und Löschen; Ordner umbenennen geht nur als Transfer mit Fortschritt, nicht als stilles „Rename“.
-- Große Dateien als Multipart-Upload mit mehreren Teilen gleichzeitig. Pause bricht den Multipart-Upload ab (`AbortMultipartUpload`), damit keine unsichtbaren Teile Speicher kosten.
+- Große Dateien als Multipart-Upload mit mehreren Teilen gleichzeitig. Pause und ein Verbindungsverlust behalten die Teile auf dem Server, damit der Upload dort weitergeht (`ListParts`); Abbrechen, ein Fehlschlag oder ein Neubeginn verwirft ihn (`AbortMultipartUpload`), damit keine unsichtbaren Teile Speicher kosten, und ferge merkt sich offene Uploads über einen Neustart hinweg, um sie fortzusetzen oder aufzuräumen.
 - Änderungszeit: Listings zeigen `LastModified` (die Upload-Zeit). Beim Hochladen schreibt ferge die Änderungszeit der Quelle als `x-amz-meta-mtime` (wie rclone); der Inspector zeigt sie.
 - Testserver: MinIO mit einem Bucket, der `many/` und `tree/` enthält, und einem zweiten, leeren.
 

@@ -74,8 +74,7 @@ impl Protocol {
     pub(crate) fn user_hint(self) -> &'static str {
         match self {
             Self::Sftp => "From ssh_config, or your login name",
-            Self::Ftp | Self::Ftps => "anonymous if empty",
-            Self::S3 => "anonymous if empty (public buckets)",
+            Self::Ftp | Self::Ftps | Self::S3 => "anonymous if empty",
         }
     }
 
@@ -313,6 +312,23 @@ fn fill_in_region(parts: &mut Parts, region: &str) -> Result<(), String> {
     }
 }
 
+/// The protocol the scheme of an address in the server field names, if
+/// it names one: the form follows it while it is typed, so that its fields
+/// and hints fit. Endpoint URLs (`https://…`) name none; they are S3 only
+/// when S3 is chosen.
+pub(crate) fn named_protocol(server: &str) -> Option<Protocol> {
+    let (scheme, _) = server.trim().split_once("://")?;
+    [
+        ("sftp", Protocol::Sftp),
+        ("ftp", Protocol::Ftp),
+        ("ftps", Protocol::Ftps),
+        ("s3", Protocol::S3),
+        ("s3+http", Protocol::S3),
+    ]
+    .into_iter()
+    .find_map(|(name, protocol)| scheme.eq_ignore_ascii_case(name).then_some(protocol))
+}
+
 /// What follows `scheme://` in `text`, the scheme in any case.
 fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
     let (given, rest) = text.split_once("://")?;
@@ -479,6 +495,21 @@ mod tests {
             sftp("local", "22", "", ""),
             Ok(shown(Protocol::Sftp, "local", Some(22), None, None))
         );
+    }
+
+    #[test]
+    fn the_scheme_of_a_typed_address_names_the_protocol() {
+        assert_eq!(
+            named_protocol("s3://key@127.0.0.1:2900/b"),
+            Some(Protocol::S3)
+        );
+        assert_eq!(named_protocol("S3+HTTP://minio"), Some(Protocol::S3));
+        assert_eq!(named_protocol(" ftps://host"), Some(Protocol::Ftps));
+        assert_eq!(named_protocol("ftp://host"), Some(Protocol::Ftp));
+        assert_eq!(named_protocol("sftp://host"), Some(Protocol::Sftp));
+        assert_eq!(named_protocol("https://s3.example.org"), None);
+        assert_eq!(named_protocol("s3"), None, "not yet an address");
+        assert_eq!(named_protocol("me@host"), None);
     }
 
     #[test]

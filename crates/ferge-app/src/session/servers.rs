@@ -166,8 +166,8 @@ impl QuickConnect {
         let user = field(protocol.user_hint(), false, window, cx);
         let password = field("Asked for when needed", true, window, cx);
         let path = field(protocol.path_hint(), false, window, cx);
-        let region = field("Found out if empty", false, window, cx);
-        let submits = [&host, &port, &user, &password, &path, &region]
+        let region = field("Automatic", false, window, cx);
+        let mut submits = [&host, &port, &user, &password, &path, &region]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
@@ -176,7 +176,14 @@ impl QuickConnect {
                     }
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        submits.push(
+            cx.subscribe_in(&host, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    this.servers.quick.follow_scheme(window, cx);
+                }
+            }),
+        );
         Self {
             protocol,
             host,
@@ -218,6 +225,16 @@ impl QuickConnect {
                 region: &region,
             },
         )
+    }
+
+    /// Switches to the protocol an address typed into the server field
+    /// names by its scheme.
+    fn follow_scheme(&mut self, window: &mut Window, cx: &mut Context<Session>) {
+        let named = server_form::named_protocol(&self.host.read(cx).value());
+        if let Some(protocol) = named.filter(|protocol| *protocol != self.protocol) {
+            self.choose(protocol, window, cx);
+            cx.notify();
+        }
     }
 
     /// Switches the protocol; the hints follow.

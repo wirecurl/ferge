@@ -92,7 +92,7 @@ impl BookmarkEditor {
         let port = field(hints.port_hint(), port, window, cx);
         let user = field(hints.user_hint(), user, window, cx);
         let path = field(path_hint(kind), path, window, cx);
-        let region = field("Found out if empty", region, window, cx);
+        let region = field("Automatic", region, window, cx);
         let key = field(
             "From ssh_config and the SSH agent",
             draft
@@ -103,7 +103,7 @@ impl BookmarkEditor {
             window,
             cx,
         );
-        let submits = [&name, &host, &port, &user, &path, &region, &key]
+        let mut submits = [&name, &host, &port, &user, &path, &region, &key]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
@@ -112,7 +112,22 @@ impl BookmarkEditor {
                     }
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        submits.push(cx.subscribe_in(
+            &host,
+            window,
+            |this, host, event: &InputEvent, window, cx| {
+                // An address typed with a scheme picks the protocol.
+                let named = server_form::named_protocol(&host.read(cx).value());
+                if let InputEvent::Change = event
+                    && let Kind::Server(chosen) = this.kind
+                    && let Some(protocol) = named.filter(|protocol| *protocol != chosen)
+                {
+                    this.choose(Kind::Server(protocol), window, cx);
+                    cx.notify();
+                }
+            },
+        ));
         let folders = library
             .folders
             .iter()

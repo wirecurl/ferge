@@ -322,6 +322,25 @@ impl FileBrowser {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        for file in self.files_to_open(cx) {
+            Edits::open(Arc::clone(&self.remote), file, cx);
+        }
+    }
+
+    /// Opens the selected files in a program the user picks.
+    pub(super) fn on_open_with(
+        &mut self,
+        _: &actions::OpenWith,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for file in self.files_to_open(cx) {
+            Edits::open_with(Arc::clone(&self.remote), file, cx);
+        }
+    }
+
+    /// The selected files (not folders), unless too many to open at once.
+    fn files_to_open(&self, cx: &mut Context<Self>) -> Vec<RemotePath> {
         let files: Vec<RemotePath> = self
             .selected_entries()
             .into_iter()
@@ -330,13 +349,11 @@ impl FileBrowser {
             .collect();
         if files.len() > EDIT_AT_ONCE {
             cx.emit(BrowserEvent::Failed(format!(
-                "Select at most {EDIT_AT_ONCE} files to edit at once"
+                "Select at most {EDIT_AT_ONCE} files to open at once"
             )));
-            return;
+            return Vec::new();
         }
-        for file in files {
-            Edits::open(Arc::clone(&self.remote), file, cx);
-        }
+        files
     }
 
     pub(super) fn on_copy_address(

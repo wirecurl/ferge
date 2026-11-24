@@ -18,6 +18,15 @@ use crate::appearance::Appearance;
 use crate::prompts::{Prompter, TaggedPrompt};
 use crate::runtime;
 
+/// Which program opens a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program {
+    /// The editor from the settings, or the desktop's editor for text.
+    Editor,
+    /// One the user picks in the system's chooser.
+    Chosen,
+}
+
 /// The editing sessions of the window.
 pub(crate) struct Edits {
     editing: Editing,
@@ -95,6 +104,16 @@ impl Edits {
     /// else as a copy that goes back to the server on every save. Problems
     /// are shown as notifications.
     pub(crate) fn open(remote: Arc<dyn Remote>, path: RemotePath, cx: &App) {
+        Self::start(remote, path, Program::Editor, cx);
+    }
+
+    /// Like [`Edits::open`], in a program the user picks in the system's
+    /// chooser.
+    pub(crate) fn open_with(remote: Arc<dyn Remote>, path: RemotePath, cx: &App) {
+        Self::start(remote, path, Program::Chosen, cx);
+    }
+
+    fn start(remote: Arc<dyn Remote>, path: RemotePath, program: Program, cx: &App) {
         let edits = cx.global::<Self>();
         let (editing, prompter) = (edits.editing.clone(), edits.prompter.clone());
         let editor = cx
@@ -113,8 +132,16 @@ impl Edits {
                     }
                 }
             };
-            if let Err(error) = edit::editor::open(local, editor).await {
-                prompter.notice(format!("Could not open {name} in an editor: {error}"));
+            let opened = match program {
+                Program::Editor => edit::editor::open(local, editor)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Program::Chosen => edit::open_with::open_with(local)
+                    .await
+                    .map_err(|error| error.to_string()),
+            };
+            if let Err(error) = opened {
+                prompter.notice(format!("Could not open {name}: {error}"));
             }
         });
     }

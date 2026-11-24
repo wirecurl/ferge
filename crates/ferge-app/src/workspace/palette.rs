@@ -110,6 +110,12 @@ pub(crate) fn commands() -> Vec<Command> {
             IconName::FilePlus,
         ),
         ("Edit", Box::new(actions::EditFile), list, IconName::FilePen),
+        (
+            "Open with…",
+            Box::new(actions::OpenWith),
+            list,
+            IconName::ExternalLink,
+        ),
         ("Rename", Box::new(actions::Rename), list, IconName::Pencil),
         (
             "Duplicate",

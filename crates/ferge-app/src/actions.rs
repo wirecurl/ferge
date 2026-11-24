@@ -97,6 +97,8 @@ actions!(
         /// Opens the selected files in an editor; files of servers go back
         /// to the server on every save.
         EditFile,
+        /// Like `EditFile`, in a program picked in the system's chooser.
+        OpenWith,
     ]
 );
 

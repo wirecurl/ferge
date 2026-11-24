@@ -20,6 +20,7 @@
 //! there is kept, and found again by [`clean_up`] after a restart.
 
 pub mod editor;
+pub mod open_with;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

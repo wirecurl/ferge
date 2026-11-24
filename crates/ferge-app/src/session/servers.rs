@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 use std::time::SystemTime;
 
-use ferge_core::Destination;
 use ferge_core::library::{BookmarkId, FolderId};
+use ferge_core::{Destination, SftpTarget};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity,
@@ -307,9 +307,15 @@ impl Session {
                     ..ConnectRequest::to(bookmark.destination.clone())
                 }
             }
-            Row::Host(alias) => match Destination::parse(alias) {
-                Ok(destination) => ConnectRequest::to(destination),
-                Err(_) => return,
+            // An alias from ssh_config, never an address to parse.
+            Row::Host(alias) => match SftpTarget::new(alias) {
+                Ok(target) => ConnectRequest::to(Destination::Sftp(target)),
+                Err(error) => {
+                    cx.emit(SessionEvent::Failed(format!(
+                        "Cannot connect to “{alias}”: {error}"
+                    )));
+                    return;
+                }
             },
             Row::Recent(index, _) => {
                 let Some(recent) = self.library.history.get(*index) else {
@@ -889,11 +895,11 @@ fn row_menu(
                     .on_click(send(LibraryAction::DuplicateFavorite(*id))),
             )
             .item(PopupMenuItem::new("Delete…").on_click(send(LibraryAction::DeleteFavorite(*id)))),
-        Row::Host(alias) => match Destination::parse(alias) {
-            Ok(destination) => menu.item(PopupMenuItem::new("Add to favorites…").on_click(send(
+        Row::Host(alias) => match SftpTarget::new(alias) {
+            Ok(target) => menu.item(PopupMenuItem::new("Add to favorites…").on_click(send(
                 LibraryAction::NewFavorite {
                     folder: None,
-                    destination: Some(destination),
+                    destination: Some(Destination::Sftp(target)),
                 },
             ))),
             Err(_) => menu,

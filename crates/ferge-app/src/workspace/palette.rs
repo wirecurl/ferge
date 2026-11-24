@@ -1,6 +1,6 @@
 //! Opening the command palette and carrying out what is chosen in it.
 
-use ferge_core::{Destination, EntryKind};
+use ferge_core::{Destination, EntryKind, SftpTarget};
 use gpui::{Action, AppContext as _, Context, SharedString, Window};
 use gpui_component::ActiveTheme as _;
 use gpui_component::kbd::Kbd;
@@ -270,12 +270,12 @@ impl Workspace {
             ));
         }
         for host in self.ssh_hosts.iter() {
-            if let Ok(destination) = Destination::parse(host) {
+            if let Ok(target) = SftpTarget::new(host) {
                 items.push(server_item(
                     host.to_string(),
                     "from ~/.ssh/config".to_owned(),
                     IconName::SquareTerminal,
-                    ConnectRequest::to(destination),
+                    ConnectRequest::to(Destination::Sftp(target)),
                 ));
             }
         }

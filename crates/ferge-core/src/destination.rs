@@ -102,7 +102,7 @@ impl FtpTarget {
     /// A target for `host`, which must be a host name or address like for
     /// [`SftpTarget::new`].
     pub fn new(host: &str, tls: FtpTls) -> Result<Self> {
-        let host = SftpTarget::new(host)?.host;
+        let host = checked_host(host, false)?;
         Ok(Self {
             host,
             port: None,
@@ -145,7 +145,7 @@ impl S3Target {
     /// A target for the endpoint `host`, a host name or address like for
     /// [`SftpTarget::new`], over HTTPS.
     pub fn new(host: &str) -> Result<Self> {
-        let host = SftpTarget::new(host)?.host;
+        let host = checked_host(host, false)?;
         Ok(Self {
             host,
             port: None,
@@ -222,7 +222,7 @@ impl WebDavTarget {
     /// A target for `host`, a host name or address like for
     /// [`SftpTarget::new`], over HTTPS.
     pub fn new(host: &str) -> Result<Self> {
-        let host = SftpTarget::new(host)?.host;
+        let host = checked_host(host, false)?;
         Ok(Self {
             host,
             port: None,
@@ -264,23 +264,11 @@ impl SftpTarget {
     ///
     /// The host must be a non-empty host name or alias: letters, digits,
     /// `.`, `-`, `_`, `+`, `~`, and `:` and `%` for IPv6 addresses, which may
-    /// be in brackets. It must not start with `-`.
+    /// be in brackets. Aliases may also contain `/`, as some tools write them
+    /// to group servers (`team/web`). It must not start with `-` or `/`.
     pub fn new(host: &str) -> Result<Self> {
-        let host = host.trim();
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|inner| inner.strip_suffix(']'))
-            .unwrap_or(host);
-        let valid = !bare.is_empty()
-            && !bare.starts_with('-')
-            && bare
-                .chars()
-                .all(|c| c != '/' && crate::remote::sftp::config::is_alias_char(c));
-        if !valid {
-            return Err(Error::Config(format!("invalid host {host:?}")));
-        }
         Ok(Self {
-            host: bare.to_owned(),
+            host: checked_host(host, true)?,
             port: None,
             user: None,
             path: None,
@@ -304,6 +292,25 @@ impl SftpTarget {
 
 /// `user@host:port` with the parts that are set; IPv6 addresses in
 /// brackets.
+/// `host` without surrounding brackets, if it is a host name or address
+/// (see [`SftpTarget::new`]); with `alias`, `/` is allowed too.
+fn checked_host(host: &str, alias: bool) -> Result<String> {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let valid = !bare.is_empty()
+        && !bare.starts_with(['-', '/'])
+        && bare
+            .chars()
+            .all(|c| (alias || c != '/') && crate::remote::sftp::config::is_alias_char(c));
+    if !valid {
+        return Err(Error::Config(format!("invalid host {host:?}")));
+    }
+    Ok(bare.to_owned())
+}
+
 fn authority(user: Option<&str>, host: &str, port: Option<u16>) -> String {
     let mut authority = String::new();
     if let Some(user) = user {
@@ -422,7 +429,14 @@ impl Destination {
             None => (input, None),
         };
         let options = SftpOptions::parse_destination(authority)?;
-        let mut target = SftpTarget::new(&options.host)?;
+        // An alias with `/` is written `%2F` in an address (see `Display`);
+        // IPv6 addresses keep `%` for their zone.
+        let host = if options.host.contains(':') {
+            options.host
+        } else {
+            options.host.replace("%2F", "/").replace("%2f", "/")
+        };
+        let mut target = SftpTarget::new(&host)?;
         target.port = options.port;
         target.user = options.user;
         target.path = path;
@@ -498,7 +512,13 @@ impl fmt::Display for Destination {
             Self::Local { path: None } => f.write_str("local"),
             Self::Local { path: Some(path) } => f.write_str(path.as_str()),
             Self::Sftp(target) => {
-                write!(f, "sftp://{}", target.authority())?;
+                // A `/` in an alias would start the path.
+                let host = target.host.replace('/', "%2F");
+                write!(
+                    f,
+                    "sftp://{}",
+                    authority(target.user.as_deref(), &host, target.port)
+                )?;
                 if let Some(path) = &target.path {
                     f.write_str(&percent_encode_path(path.as_str()))?;
                 }
@@ -666,6 +686,36 @@ mod tests {
     }
 
     #[test]
+    fn aliases_with_a_slash() {
+        // Written by tools that group servers, e.g. `Host team/web`.
+        let Destination::Sftp(alias) = Destination::parse("team/web").unwrap() else {
+            panic!("not SFTP");
+        };
+        assert_eq!(alias.host, "team/web");
+        assert!(alias.path.is_none());
+        let address = Destination::Sftp(alias.clone()).address();
+        assert_eq!(address, "sftp://team%2Fweb");
+        assert_eq!(
+            Destination::parse(&address).unwrap(),
+            Destination::Sftp(alias)
+        );
+        assert_eq!(
+            Destination::Sftp(SftpTarget::new("team/web").unwrap()).title(),
+            "team/web"
+        );
+        let Destination::Sftp(target) = Destination::parse("sftp://u@team%2fweb/srv").unwrap()
+        else {
+            panic!("not SFTP");
+        };
+        assert_eq!(target.host, "team/web");
+        assert_eq!(target.path.unwrap().as_str(), "/srv");
+        // Other protocols name real hosts, where `/` starts the path.
+        assert!(FtpTarget::new("team/web", FtpTls::Explicit).is_err());
+        assert!(S3Target::new("team/web").is_err());
+        assert!(WebDavTarget::new("team/web").is_err());
+    }
+
+    #[test]
     fn addresses_round_trip() {
         for address in [
             "local",
@@ -681,6 +731,8 @@ mod tests {
             "s3://AKIDEXAMPLE@s3.eu-central-1.amazonaws.com/bucket/a b",
             "s3://host:9000/b?region=eu-west-1",
             "s3+http://key@127.0.0.1:9000",
+            "team/web",
+            "sftp://me@team%2Fweb:2222/srv",
         ] {
             let parsed = Destination::parse(address).unwrap();
             let canonical = parsed.address();
@@ -798,6 +850,7 @@ mod tests {
             "10.0.0.1",
             "[fe80::1%eth0]",
             "bücher.example",
+            "team/web",
         ] {
             assert!(SftpTarget::new(good).is_ok(), "{good:?}");
         }
@@ -833,12 +886,12 @@ mod tests {
         for bad in [
             "",
             "a b",
-            "a/b",
             "u@h",
             "-x",
             "[]",
             "*",
             "a,b",
+            "/a",
             "a?",
             "!a",
             "a|b",

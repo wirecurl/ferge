@@ -11,6 +11,7 @@ use std::sync::Arc;
 use ferge_core::connect::{self, ConnectOptions, Connection as Established};
 use ferge_core::library::{BookmarkId, LibrarySnapshot};
 use ferge_core::remote::sftp::SftpRemote;
+use ferge_core::terminal::{self, SshLogin, TerminalTarget};
 use ferge_core::transfer::TransferQueue;
 use ferge_core::{Destination, EntryKind, Remote, RemotePath};
 use futures::channel::mpsc;
@@ -138,6 +139,8 @@ enum Mode {
 struct Connection {
     /// Where the connection went, without the current directory.
     destination: Destination,
+    /// The key tried first, for a terminal on the same server.
+    identity_file: Option<PathBuf>,
     browser: Entity<FileBrowser>,
     /// The SFTP session of the login, which can open one as root.
     login: Option<SftpRemote>,
@@ -506,6 +509,7 @@ impl Session {
         }
         self.connection = Some(Connection {
             destination: request.destination.with_path(None),
+            identity_file: request.identity_file.clone(),
             browser,
             login,
             login_remote: remote_for_login,
@@ -551,6 +555,54 @@ impl Session {
             browser.update(cx, |browser, cx| browser.set_options(options, cx));
         }
         cx.notify();
+    }
+
+    /// Opens the system's terminal in `folder` of this pane, or in the
+    /// folder shown.
+    fn open_terminal(&mut self, folder: Option<RemotePath>, cx: &mut Context<Self>) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let path = folder.unwrap_or_else(|| connection.browser.read(cx).path().clone());
+        let target = match &connection.destination {
+            Destination::Local { .. } => TerminalTarget::Local(PathBuf::from(path.as_str())),
+            Destination::Sftp(target) => TerminalTarget::Ssh(SshLogin {
+                host: target.host.clone(),
+                port: target.port,
+                user: target.user.clone(),
+                identity_file: connection.identity_file.clone(),
+                ssh_config: self.context.ssh_config.clone(),
+                path,
+            }),
+            other => {
+                let protocol = other.protocol().map_or("These", |protocol| protocol.name());
+                cx.emit(SessionEvent::Failed(format!(
+                    "{protocol} servers have no shell to open a terminal in"
+                )));
+                return;
+            }
+        };
+        let opening = runtime::spawn(cx, terminal::open(target));
+        cx.spawn(async move |this, cx| {
+            let message = match opening.await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
+            };
+            let _ = this.update(cx, |_, cx| cx.emit(SessionEvent::Failed(message)));
+        })
+        .detach();
+    }
+
+    /// The selected folder, if exactly one folder is selected.
+    fn selected_folder(&self, cx: &App) -> Option<RemotePath> {
+        let browser = self.connection.as_ref()?.browser.read(cx);
+        match browser.selected_entries().as_slice() {
+            [entry] if entry.kind() == EntryKind::Directory => {
+                Some(browser.path().join(&entry.name))
+            }
+            _ => None,
+        }
     }
 
     fn on_disconnect(
@@ -861,6 +913,15 @@ impl Render for Session {
                 this.toggle_root(window, cx);
             }))
             .on_action(cx.listener(Self::on_go_to_folder))
+            .on_action(cx.listener(|this, _: &actions::OpenInTerminal, _, cx| {
+                this.open_terminal(None, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::OpenSelectionInTerminal, _, cx| {
+                    let folder = this.selected_folder(cx);
+                    this.open_terminal(folder, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::ToggleHiddenFiles, _, cx| {
                 let mut options = this.options;
                 options.show_hidden = !options.show_hidden;

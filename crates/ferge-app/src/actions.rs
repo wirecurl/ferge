@@ -26,6 +26,11 @@ actions!(
         ToggleServers,
         /// Works as root on the pane's server (through sudo), or stops.
         ToggleRoot,
+        /// Opens the system's terminal in the folder shown, on this computer
+        /// or over SSH on the pane's server.
+        OpenInTerminal,
+        /// Opens the system's terminal in the selected folder.
+        OpenSelectionInTerminal,
         FocusLeftPane,
         FocusRightPane,
     ]
@@ -102,6 +107,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-l", GoToFolder, pane),
         KeyBinding::new("cmd-shift-g", GoToFolder, pane),
         KeyBinding::new("cmd-shift-k", ToggleServers, pane),
+        KeyBinding::new("cmd-shift-t", OpenInTerminal, pane),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -109,6 +115,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-l", GoToFolder, pane),
         KeyBinding::new("ctrl-shift-g", GoToFolder, pane),
         KeyBinding::new("ctrl-shift-k", ToggleServers, pane),
+        KeyBinding::new("ctrl-shift-t", OpenInTerminal, pane),
     ]);
     let context = Some(FILE_LIST);
     cx.bind_keys([

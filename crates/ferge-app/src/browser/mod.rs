@@ -219,6 +219,15 @@ impl FileBrowser {
         &self.remote
     }
 
+    /// Whether a terminal can open here: on this computer and over SSH, not
+    /// on servers without a shell.
+    pub(crate) fn has_shell(&self) -> bool {
+        matches!(
+            self.address,
+            Destination::Local { .. } | Destination::Sftp(_)
+        )
+    }
+
     /// Continues on `remote`, e.g. the same server as root: same folder and
     /// history, fresh listings. What is shown stays until the new listing
     /// replaces it.

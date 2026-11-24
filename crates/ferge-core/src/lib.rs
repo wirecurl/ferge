@@ -19,11 +19,13 @@ pub mod library;
 pub mod listing;
 pub mod ops;
 pub mod path;
+pub mod programs;
 pub mod quick_look;
 pub mod remote;
 pub mod secrets;
 pub mod settings;
 pub mod sync;
+pub mod terminal;
 pub mod tls;
 pub mod transfer;
 

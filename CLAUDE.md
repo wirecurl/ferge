@@ -7,7 +7,8 @@ PLAN.md is the binding source for technology, architecture and performance budge
 - `crates/ferge-core` – UI-independent core: remote backends (`local`, `sftp`, `ftp`, `s3` through OpenDAL, `webdav`), `tls`
   (certificate checks and the questions about them), listings, `transfer` (queue,
   pause/resume, conflicts), `library` (SQLite: favorites, folders, history), `secrets`
-  (keyring / encrypted file), `settings` (TOML file, edited in place, watched), `desktop`
+  (keyring / encrypted file), `settings` (TOML file, edited in place, watched), `terminal`
+  (opens the system's terminal at a folder, over the system's `ssh` for servers), `desktop`
   (desktop fonts via the XDG portal), `document` (previews: spreadsheets, office text, PDF
   pages, pictures; bounded against hostile files, and read by the app only through
   `document::worker`, a separate `ferge --preview-worker` process with a memory limit from the

@@ -222,6 +222,7 @@ impl FileBrowser {
         let (muted, ring) = (theme.muted_foreground, theme.list_active_border);
         let multiple = !self.marked.is_empty();
         let mono = theme.mono_font_family.clone();
+        let has_shell = self.has_shell();
         let this = cx.entity().downgrade();
         range
             .filter_map(|index| {
@@ -306,7 +307,8 @@ impl FileBrowser {
                     )
                     .context_menu({
                         let focus = self.focus.clone();
-                        move |menu, _, _| row_menu(menu, &focus, is_dir)
+                        let terminal = is_dir && has_shell;
+                        move |menu, _, _| row_menu(menu, &focus, is_dir, terminal)
                     });
                 Some(row.into_any_element())
             })
@@ -323,6 +325,7 @@ impl FileBrowser {
     ) -> ContextMenu<gpui::Stateful<gpui::Div>> {
         let focus = self.focus.clone();
         let show_hidden = self.options.show_hidden;
+        let terminal = self.has_shell();
         element
             .on_mouse_down(
                 gpui::MouseButton::Right,
@@ -333,7 +336,7 @@ impl FileBrowser {
             )
             .context_menu(move |menu, _, cx| {
                 let can_paste = cx.has_global::<FileClipboard>();
-                folder_menu(menu, &focus, can_paste, show_hidden)
+                folder_menu(menu, &focus, can_paste, show_hidden, terminal)
             })
     }
 
@@ -518,10 +521,19 @@ fn row_menu(
     menu: gpui_component::menu::PopupMenu,
     focus: &gpui::FocusHandle,
     is_dir: bool,
+    terminal: bool,
 ) -> gpui_component::menu::PopupMenu {
     let menu = menu.action_context(focus.clone());
     let menu = if is_dir {
         menu.menu("Open", Box::new(actions::Open))
+    } else {
+        menu
+    };
+    let menu = if terminal {
+        menu.menu(
+            "Open in terminal",
+            Box::new(actions::OpenSelectionInTerminal),
+        )
     } else {
         menu
     };
@@ -545,13 +557,20 @@ fn folder_menu(
     focus: &gpui::FocusHandle,
     can_paste: bool,
     show_hidden: bool,
+    terminal: bool,
 ) -> gpui_component::menu::PopupMenu {
-    menu.action_context(focus.clone())
+    let menu = menu
+        .action_context(focus.clone())
         .menu("New folder", Box::new(actions::NewFolder))
         .menu("New file", Box::new(actions::NewFile))
         .menu_with_enable("Paste", Box::new(actions::Paste), can_paste)
-        .separator()
-        .menu("Copy address", Box::new(actions::CopyAddress))
+        .separator();
+    let menu = if terminal {
+        menu.menu("Open in terminal", Box::new(actions::OpenInTerminal))
+    } else {
+        menu
+    };
+    menu.menu("Copy address", Box::new(actions::CopyAddress))
         .menu("Refresh", Box::new(actions::Refresh))
         .menu_with_check(
             "Show hidden files",

@@ -22,6 +22,9 @@ impl Workspace {
         let theme = cx.theme();
         let (border, background) = (theme.border, theme.background);
         let connected = self.active_browser(cx).is_some();
+        let has_shell = self
+            .active_browser(cx)
+            .is_some_and(|browser| browser.read(cx).has_shell());
         let split = self
             .tabs
             .get(self.active)
@@ -46,6 +49,11 @@ impl Workspace {
                 tool("delete", IconName::Delete, "Delete")
                     .disabled(!connected)
                     .on_click(dispatch(Box::new(actions::Delete))),
+            )
+            .child(
+                tool("terminal", IconName::SquareTerminal, "Open in terminal")
+                    .disabled(!has_shell)
+                    .on_click(dispatch(Box::new(actions::OpenInTerminal))),
             );
         let view_tools = style::track(ControlSize::Regular, cx)
             .child(

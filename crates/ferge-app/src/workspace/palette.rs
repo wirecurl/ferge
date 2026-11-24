@@ -86,6 +86,12 @@ pub(crate) fn commands() -> Vec<Command> {
             IconName::ShieldUser,
         ),
         (
+            "Open in terminal",
+            Box::new(actions::OpenInTerminal),
+            pane,
+            IconName::SquareTerminal,
+        ),
+        (
             "Quick look",
             Box::new(actions::Preview),
             list,

@@ -247,7 +247,36 @@ pub(super) async fn open_writer(
             return Err(sftp_error(path, error));
         }
     }
-    Ok(Box::new(SftpWriter {
+    Ok(writer(session, handle, path, offset, chunk))
+}
+
+/// Opens the existing file `path` (checked by the caller to be a regular
+/// file) for writing from the start, cut to nothing.
+pub(super) async fn open_overwriting_writer(
+    session: Arc<RawSftpSession>,
+    path: &RemotePath,
+    chunk: usize,
+) -> Result<Box<dyn FileWriter>> {
+    let handle = session
+        .open(
+            path.as_str(),
+            OpenFlags::WRITE | OpenFlags::TRUNCATE,
+            FileAttributes::empty(),
+        )
+        .await
+        .map_err(|error| sftp_error(path, error))?
+        .handle;
+    Ok(writer(session, handle, path, 0, chunk))
+}
+
+fn writer(
+    session: Arc<RawSftpSession>,
+    handle: String,
+    path: &RemotePath,
+    offset: u64,
+    chunk: usize,
+) -> Box<dyn FileWriter> {
+    Box::new(SftpWriter {
         session,
         handle: Some(handle),
         path: path.clone(),
@@ -256,7 +285,7 @@ pub(super) async fn open_writer(
         in_flight: FuturesUnordered::new(),
         confirmed: offset,
         acknowledged: BTreeMap::new(),
-    }))
+    })
 }
 
 struct SftpWriter {

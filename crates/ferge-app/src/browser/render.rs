@@ -77,6 +77,7 @@ impl Render for FileBrowser {
             .on_action(cx.listener(Self::on_cancel_rename))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_duplicate))
+            .on_action(cx.listener(Self::on_edit_file))
             .on_action(cx.listener(Self::on_copy_address))
             .on_key_down(cx.listener(Self::on_key_down))
             // Clicking anywhere in the browser makes it the keyboard target.
@@ -527,7 +528,7 @@ fn row_menu(
     let menu = if is_dir {
         menu.menu("Open", Box::new(actions::Open))
     } else {
-        menu
+        menu.menu("Edit", Box::new(actions::EditFile))
     };
     let menu = if terminal {
         menu.menu(

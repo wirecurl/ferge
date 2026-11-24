@@ -260,6 +260,37 @@ pub trait Remote: Send + Sync + fmt::Debug + 'static {
 
     /// Sets the permission bits (`0o7777` mask) of `path`.
     async fn chmod(&self, path: &RemotePath, mode: u32) -> Result<()>;
+
+    /// Owner and group of `path`, following symlinks, where the backend
+    /// knows them (SFTP, this computer); `None` elsewhere.
+    async fn owner(&self, path: &RemotePath) -> Result<Option<Owner>> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Gives `path` this owner and group. Usually only root may give a file
+    /// away; others may change its group to one of their own.
+    async fn chown(&self, path: &RemotePath, owner: Owner) -> Result<()> {
+        let _ = (path, owner);
+        Err(Error::Unsupported("changing the owner of a file"))
+    }
+
+    /// Opens the existing regular file `path` (not a symlink) for writing
+    /// from the start, cut to nothing. It stays the same file, with its
+    /// owner, group, permissions and links, but holds part of the new
+    /// contents while they are written: only for files that cannot be
+    /// replaced ([`Remote::rename_replace`]) without losing those.
+    async fn open_overwriting_writer(&self, path: &RemotePath) -> Result<Box<dyn FileWriter>> {
+        let _ = path;
+        Err(Error::Unsupported("writing over a file in place"))
+    }
+}
+
+/// Who a file belongs to, as numbers on its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// Size of the chunks produced by [`ByteStream`]s of the built-in backends.

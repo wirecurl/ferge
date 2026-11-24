@@ -104,7 +104,8 @@ impl Render for SettingsView {
                 Settings::new("settings")
                     .sidebar_width(px(200.))
                     .with_group_variant(GroupBoxVariant::Outline)
-                    .page(appearance_page(cx)),
+                    .page(appearance_page(cx))
+                    .page(editing_page()),
             )
     }
 }
@@ -128,6 +129,57 @@ fn appearance_page(cx: &App) -> SettingPage {
                 )
                 .item(file_item()),
         ])
+}
+
+fn editing_page() -> SettingPage {
+    SettingPage::new("Editing")
+        .icon(IconName::File)
+        .resettable(true)
+        .groups([SettingGroup::new()
+            .title("Files of servers")
+            .description(
+                "Edit opens a copy of the file. Every time you save it, ferge puts it \
+                 back on the server.",
+            )
+            .items([editor_item(), check_conflicts_item()])])
+}
+
+fn editor_item() -> SettingItem {
+    SettingItem::new(
+        "Editor",
+        SettingField::input(
+            |cx| {
+                let editor = &cx.global::<Appearance>().settings().edit.editor;
+                editor.clone().unwrap_or_default().into()
+            },
+            |value: SharedString, cx| {
+                let command = Some(value.trim().to_owned()).filter(|command| !command.is_empty());
+                Appearance::change(Change::Editor(command), cx);
+            },
+        )
+        .default_value(SharedString::default()),
+    )
+    .description(
+        "A command such as zed or code --wait; the file is added at the end. Left empty, \
+         the editor your desktop uses for text opens.",
+    )
+    .keywords(["editor", "edit", "program", "open with"])
+}
+
+fn check_conflicts_item() -> SettingItem {
+    SettingItem::new(
+        "Ask before replacing changes on the server",
+        SettingField::switch(
+            |cx| cx.global::<Appearance>().settings().edit.check_conflicts,
+            |check: bool, cx| Appearance::change(Change::CheckConflicts(check), cx),
+        )
+        .default_value(true),
+    )
+    .description(
+        "If someone else changed the file on the server since you opened it, a save asks \
+         first instead of replacing their changes.",
+    )
+    .keywords(["conflict", "overwrite", "replace", "upload"])
 }
 
 fn theme_item() -> SettingItem {

@@ -5,6 +5,7 @@
 //! Questions from connections take precedence and are shown on top; they
 //! belong to a tab and disappear with it.
 
+use ferge_core::edit::{EditConflict, EditSnapshot, EditState};
 use ferge_core::interaction::{CertificatePrompt, HostKeyDecision, HostKeyPrompt, PlaintextPrompt};
 use ferge_core::library::{BookmarkDraft, BookmarkId, FolderId, Library};
 use ferge_core::transfer::{
@@ -87,6 +88,10 @@ pub(super) enum ActivePrompt {
         reply: futures::channel::oneshot::Sender<DirectAnswer>,
         remember: bool,
     },
+    EditConflict {
+        conflict: EditConflict,
+        reply: futures::channel::oneshot::Sender<bool>,
+    },
 }
 
 impl ActivePrompt {
@@ -95,7 +100,7 @@ impl ActivePrompt {
             Self::Trust { session, .. }
             | Self::Secret { session, .. }
             | Self::Master { session, .. } => *session,
-            Self::Conflict { .. } | Self::Direct { .. } => None,
+            Self::Conflict { .. } | Self::Direct { .. } | Self::EditConflict { .. } => None,
         }
     }
 }
@@ -142,6 +147,9 @@ pub(super) enum ConfirmAction {
     },
     /// Close the window although these transfers need ferge.
     CloseWhileCopying(Vec<TransferId>),
+    /// Close the window although these edited files hold changes that are
+    /// not on their servers.
+    CloseWithUnsavedEdits(Vec<EditSnapshot>),
 }
 
 impl Workspace {
@@ -290,6 +298,10 @@ impl Workspace {
                     remember: false,
                 })
             }
+            PromptRequest::EditConflict { conflict, reply } => {
+                window.focus(&self.prompt_focus, cx);
+                Some(ActivePrompt::EditConflict { conflict, reply })
+            }
             PromptRequest::Notice(message) => {
                 window.push_notification(Notification::error(message), cx);
                 None
@@ -343,6 +355,15 @@ impl Workspace {
         }) = self.prompt.take()
         {
             let _ = reply.send(DirectAnswer { allow, remember });
+        }
+        self.show_next_prompt(window, cx);
+    }
+
+    /// Replace the server's file with the edited copy, or (`false`, also
+    /// when dismissed) keep it.
+    fn answer_edit_conflict(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ActivePrompt::EditConflict { reply, .. }) = self.prompt.take() {
+            let _ = reply.send(replace);
         }
         self.show_next_prompt(window, cx);
     }
@@ -425,6 +446,9 @@ impl Workspace {
             Some(ActivePrompt::Master { .. }) => self.answer_master(false, window, cx),
             Some(ActivePrompt::Conflict { .. }) => self.answer_conflict(None, window, cx),
             Some(ActivePrompt::Direct { .. }) => self.answer_direct(false, window, cx),
+            Some(ActivePrompt::EditConflict { .. }) => {
+                self.answer_edit_conflict(false, window, cx);
+            }
             None => {}
         }
     }
@@ -690,6 +714,7 @@ impl Workspace {
                     .into(),
                 "Pause and close".into(),
             ),
+            ConfirmAction::CloseWithUnsavedEdits(edits) => Self::unsaved_edits_text(edits),
         };
         self.dialog = Some(Dialog::Confirm {
             title,
@@ -699,6 +724,50 @@ impl Workspace {
         });
         window.focus(&self.prompt_focus, cx);
         cx.notify();
+    }
+
+    /// Title, message and button of the question before closing with edited
+    /// files that are not on their servers.
+    fn unsaved_edits_text(edits: &[EditSnapshot]) -> (SharedString, SharedString, SharedString) {
+        let why = |edit: &EditSnapshot| match &edit.state {
+            EditState::Kept => "you kept the file someone else changed on the server".to_owned(),
+            EditState::Failed(message) => format!("the upload failed: {message}"),
+            _ => "the upload did not finish in time".to_owned(),
+        };
+        let (title, reasons) = match edits {
+            [edit] => (
+                format!("{} is not on the server", crate::format::shown(&edit.name)),
+                format!("Its last changes are not on {}: {}.", edit.label, why(edit)),
+            ),
+            _ => (
+                format!("{} edited files are not on their servers", edits.len()),
+                edits
+                    .iter()
+                    .map(|edit| {
+                        format!(
+                            "{} on {}: {}.",
+                            crate::format::shown(&edit.name),
+                            edit.label,
+                            why(edit)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+        let kept = match edits {
+            [edit] => edit.local.display().to_string(),
+            _ => edits
+                .first()
+                .and_then(|edit| edit.local.parent()?.parent())
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+        };
+        let message = format!(
+            "{reasons}\n\nThe edited copies stay on this computer for 30 days, in {kept}. \
+             Cancel to keep ferge open and try again."
+        );
+        (title.into(), message.into(), "Close anyway".into())
     }
 
     fn run_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -721,6 +790,11 @@ impl Workspace {
             ConfirmAction::CloseWhileCopying(transfers) => {
                 self.close_dialog(window, cx);
                 self.close_after_pausing(transfers, window, cx);
+                return;
+            }
+            ConfirmAction::CloseWithUnsavedEdits(_) => {
+                self.close_dialog(window, cx);
+                self.close_after_edits(window, cx);
                 return;
             }
         }
@@ -896,6 +970,9 @@ impl Workspace {
             ActivePrompt::Direct {
                 request, remember, ..
             } => self.render_direct_prompt(request, *remember, cx),
+            ActivePrompt::EditConflict { conflict, .. } => {
+                self.render_edit_conflict_prompt(conflict, cx)
+            }
         };
         Some(
             Self::overlay(PROMPT_CONTEXT)
@@ -1245,6 +1322,76 @@ impl Workspace {
                 })),
         )
         .child(Self::conflict_buttons(conflict.kind, cx))
+    }
+
+    fn render_edit_conflict_prompt(
+        &self,
+        conflict: &EditConflict,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let answer = |replace: bool| {
+            cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
+                this.answer_edit_conflict(replace, window, cx);
+            })
+        };
+        let name = crate::format::shown(&conflict.name);
+        let server = crate::format::shown(&conflict.label);
+        let (title, text, replace) = match &conflict.now {
+            Some(now) => {
+                let size = crate::format::size(now.size);
+                let when = crate::format::date(now.modified);
+                let state = if when.is_empty() {
+                    format!("it is now {size}")
+                } else {
+                    format!("it is now {size}, changed {when}")
+                };
+                (
+                    format!("{name} changed on the server"),
+                    format!(
+                        "Someone changed {name} on {server} since you opened it: {state}. \
+                         Replacing it with your edited copy loses those changes."
+                    ),
+                    "Replace",
+                )
+            }
+            None => (
+                format!("{name} is gone from the server"),
+                format!(
+                    "{name} was deleted or moved on {server} since you opened it. Upload \
+                     your edited copy as {name} again?"
+                ),
+                "Upload",
+            ),
+        };
+        Self::card(cx)
+            .w(style::em(34.))
+            .track_focus(&self.prompt_focus)
+            .child(div().text_title().child(title))
+            .child(div().text_body().child(text))
+            .child(
+                div()
+                    .text_small()
+                    .text_color(muted)
+                    .child("Your copy stays as it is either way, and the next save asks again."),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("edit-conflict-keep")
+                            .label("Keep the server's file")
+                            .on_click(answer(false)),
+                    )
+                    .child(
+                        Button::new("edit-conflict-replace")
+                            .primary()
+                            .label(replace)
+                            .on_click(answer(true)),
+                    ),
+            )
     }
 
     fn render_direct_prompt(

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferge_core::connect::{self, ConnectOptions, Connection as Established};
+use ferge_core::edit::Editing;
 use ferge_core::library::{BookmarkId, LibrarySnapshot};
 use ferge_core::remote::sftp::SftpRemote;
 use ferge_core::terminal::{self, SshLogin, TerminalTarget};
@@ -155,14 +156,15 @@ struct Connection {
     _events: [Subscription; 2],
 }
 
-/// Closes SFTP sessions once no transfer uses them any more, so that
-/// neither a connection nor, above all, a session as root outlives what
-/// the user sees. What still holds the session (a finished transfer, the
-/// copied items of another tab) finds it closed.
+/// Closes SFTP sessions once no transfer or edited file uses them any
+/// more, so that neither a connection nor, above all, a session as root
+/// outlives what the user sees. What still holds the session (a finished
+/// transfer, the copied items of another tab) finds it closed.
 #[derive(Clone)]
 struct Closer {
     runtime: tokio::runtime::Handle,
     transfers: TransferQueue,
+    editing: Editing,
 }
 
 impl Closer {
@@ -170,6 +172,7 @@ impl Closer {
         Self {
             runtime: runtime::handle(cx),
             transfers: crate::transfers::Transfers::queue(cx),
+            editing: crate::editing::Edits::editing(cx),
         }
     }
 
@@ -177,6 +180,11 @@ impl Closer {
     /// session as transfers know it, and for a login also its session as
     /// root, which runs on the same connection).
     fn close(&self, remotes: Vec<Arc<dyn Remote>>, session: SftpRemote) {
+        // Files edited on it end too, once their last changes are up; each
+        // holds the connection in use until then.
+        for remote in &remotes {
+            self.editing.end_using(remote);
+        }
         let transfers = self.transfers.clone();
         self.runtime.spawn(async move {
             for remote in &remotes {
@@ -211,6 +219,12 @@ impl Drop for Connection {
         }
         if let Some(login) = self.login.take() {
             self.closer.close(users, login);
+        } else {
+            // Not SFTP: nothing to close, but files edited through this
+            // connection end with it, as they do over SFTP.
+            for remote in &users {
+                self.closer.editing.end_using(remote);
+            }
         }
     }
 }

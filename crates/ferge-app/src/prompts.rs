@@ -5,6 +5,7 @@
 //! through a oneshot channel. A dropped reply (dialog dismissed, tab closed,
 //! window gone) counts as "declined".
 
+use ferge_core::edit::EditConflict;
 use ferge_core::interaction::{CertificatePrompt, HostKeyDecision, HostKeyPrompt, PlaintextPrompt};
 use ferge_core::transfer::{Conflict, ConflictDecision, DirectRequest};
 use futures::channel::{mpsc, oneshot};
@@ -35,6 +36,12 @@ pub(crate) enum PromptRequest {
     Direct {
         request: DirectRequest,
         reply: oneshot::Sender<DirectAnswer>,
+    },
+    /// A save of an edited file would replace one that someone changed on
+    /// the server. `true` replaces it; dropping the reply keeps it.
+    EditConflict {
+        conflict: EditConflict,
+        reply: oneshot::Sender<bool>,
     },
     /// A problem that does not stop the current work, shown as a notification.
     Notice(String),
@@ -200,6 +207,16 @@ impl Prompter {
             return None;
         }
         answer.await.ok()
+    }
+
+    /// Whether to replace a file that changed on the server with the edited
+    /// copy; `false` if the question could not be asked or was dismissed.
+    pub(crate) async fn edit_conflict(&self, conflict: EditConflict) -> bool {
+        let (reply, answer) = oneshot::channel();
+        if !self.send(PromptRequest::EditConflict { conflict, reply }) {
+            return false;
+        }
+        answer.await.unwrap_or(false)
     }
 
     pub(crate) fn notice(&self, message: String) {

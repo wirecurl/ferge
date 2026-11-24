@@ -7,6 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+#[path = "common/edit_round.rs"]
+mod edit_round;
 #[path = "common/sync_round.rs"]
 mod sync_round;
 
@@ -719,6 +721,25 @@ async fn sync_round_trip_vsftpd() {
 #[ignore = "needs the FTP test server (./testserver/up.sh)"]
 async fn sync_round_trip_proftpd() {
     sync_round_trip(Server::Proftpd).await;
+}
+
+async fn edit_round_trip(server: Server) {
+    let (remote, _dir) = session(server).await;
+    let dir = scratch(&remote, "edit").await;
+    edit_round::round_trip(Arc::new(remote.clone()), &dir).await;
+    cleanup(&remote, &dir).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the FTP test server (./testserver/up.sh)"]
+async fn edit_round_trip_vsftpd() {
+    edit_round_trip(Server::Vsftpd).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the FTP test server (./testserver/up.sh)"]
+async fn edit_round_trip_proftpd() {
+    edit_round_trip(Server::Proftpd).await;
 }
 
 async fn an_unreadable_source_folder_stops_mirroring(server: Server) {

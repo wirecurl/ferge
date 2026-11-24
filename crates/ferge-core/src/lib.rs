@@ -11,6 +11,7 @@ pub mod connect;
 pub mod desktop;
 pub mod destination;
 pub mod document;
+pub mod edit;
 pub mod entry;
 pub mod error;
 mod glob;

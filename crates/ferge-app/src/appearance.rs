@@ -449,6 +449,8 @@ impl Appearance {
                 Change::FontSize(size) => appearance.font_size = *size,
                 Change::MonoFont(family) => appearance.mono_font.clone_from(family),
                 Change::SyncIgnore(patterns) => this.settings.sync.ignore.clone_from(patterns),
+                Change::Editor(command) => this.settings.edit.editor.clone_from(command),
+                Change::CheckConflicts(check) => this.settings.edit.check_conflicts = *check,
             }
         });
         Self::apply(cx);

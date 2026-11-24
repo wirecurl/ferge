@@ -1,5 +1,5 @@
 //! File operations of the browser: new folder or file, rename in place,
-//! delete, duplicate, copy address. The work runs on the I/O runtime; the
+//! delete, duplicate, copy address, edit. The work runs on the I/O runtime; the
 //! listing is reloaded when it is done.
 
 use std::sync::Arc;
@@ -12,8 +12,13 @@ use gpui_component::input::{InputEvent, InputState};
 
 use super::{BrowserEvent, FileBrowser};
 use crate::actions;
+use crate::editing::Edits;
 use crate::runtime;
 use crate::transfers::Transfers;
+
+/// Files opened in an editor with one command at most: each may be a
+/// download and an editor window.
+const EDIT_AT_ONCE: usize = 20;
 
 /// Name editing in place of a row's label.
 pub(super) struct Renaming {
@@ -308,6 +313,30 @@ impl FileBrowser {
             },
             cx,
         );
+    }
+
+    /// Opens the selected files (not folders) in an editor.
+    pub(super) fn on_edit_file(
+        &mut self,
+        _: &actions::EditFile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files: Vec<RemotePath> = self
+            .selected_entries()
+            .into_iter()
+            .filter(|entry| matches!(entry.kind(), EntryKind::File | EntryKind::Symlink))
+            .map(|entry| self.path.join(&entry.name))
+            .collect();
+        if files.len() > EDIT_AT_ONCE {
+            cx.emit(BrowserEvent::Failed(format!(
+                "Select at most {EDIT_AT_ONCE} files to edit at once"
+            )));
+            return;
+        }
+        for file in files {
+            Edits::open(Arc::clone(&self.remote), file, cx);
+        }
     }
 
     pub(super) fn on_copy_address(

@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ferge_core::edit::EditId;
 use ferge_core::library::{Library, LibrarySnapshot};
 use ferge_core::transfer::{TransferEvent, TransferId};
 use ferge_core::{Destination, Remote, RemotePath};
@@ -26,6 +27,7 @@ use self::dialogs::{ActivePrompt, ConfirmAction, Dialog};
 use crate::actions;
 use crate::appearance::Appearance;
 use crate::browser::FileBrowser;
+use crate::editing::Edits;
 use crate::inspector::{INSPECTOR_WIDTH, Inspector};
 use crate::preview::Preview;
 use crate::prompts::{self, PromptRequest, SessionId, TaggedPrompt};
@@ -44,6 +46,10 @@ const NARROW_WINDOW_WIDTH: gpui::Pixels = px(860.);
 
 /// Height of the transfer panel.
 const TRANSFER_PANEL_HEIGHT: gpui::Pixels = px(220.);
+
+/// How long closing the window waits for edited files to reach their
+/// servers before it asks.
+const EDIT_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 gpui::actions!(
     workspace,
@@ -187,6 +193,8 @@ pub(crate) struct Workspace {
     transfers_open: bool,
     /// Transfers already seen, so only new ones open the panel.
     seen_transfers: HashSet<TransferId>,
+    /// Editing sessions already seen, likewise.
+    seen_edits: HashSet<EditId>,
     inspector: Entity<Inspector>,
     inspector_open: bool,
     /// Quick look over the panes.
@@ -200,6 +208,8 @@ pub(crate) struct Workspace {
     shown_settings_issue: u64,
     /// Closing was confirmed; the window closes without asking again.
     closing: bool,
+    /// Edited files are being uploaded before the window closes.
+    checking_edits: bool,
     /// Background work and subscriptions owned by the window.
     tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -269,12 +279,57 @@ impl Workspace {
         if self.closing {
             return true;
         }
+        if self.checking_edits {
+            return false;
+        }
+        if !Edits::snapshot(cx).is_empty() {
+            self.check_edits_before_closing(window, cx);
+            return false;
+        }
+        self.transfers_allow_closing(window, cx)
+    }
+
+    /// Whether no transfer needs ferge; else asks about them.
+    fn transfers_allow_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let transfers = Transfers::needing_ferge(cx);
         if transfers.is_empty() {
             return true;
         }
         self.confirm(ConfirmAction::CloseWhileCopying(transfers), window, cx);
         false
+    }
+
+    /// Uploads what edited files saved last (a save may still be settling),
+    /// then closes, or asks first if some are not on the server.
+    fn check_edits_before_closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.checking_edits = true;
+        let editing = Edits::editing(cx);
+        let flushing = runtime::spawn(cx, async move {
+            // A server that does not answer must not keep the window open.
+            let _ = tokio::time::timeout(EDIT_FLUSH_TIMEOUT, editing.flush()).await;
+            editing.unsaved()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let unsaved = flushing.await.unwrap_or_default();
+            let _ = this.update_in(cx, |workspace, window, cx| {
+                workspace.checking_edits = false;
+                if unsaved.is_empty() {
+                    workspace.close_after_edits(window, cx);
+                } else {
+                    workspace.confirm(ConfirmAction::CloseWithUnsavedEdits(unsaved), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Closes the window once the edited files are dealt with, unless a
+    /// transfer needs asking about first.
+    pub(super) fn close_after_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transfers_allow_closing(window, cx) {
+            self.closing = true;
+            window.remove_window();
+        }
     }
 
     /// Pauses `transfers`, waits a moment for them to save where they stand,
@@ -349,17 +404,9 @@ impl Workspace {
                 }
             }
         });
-        let mut transfer_events = Transfers::install(sender.clone(), options.ephemeral, cx);
-        let transfer_listener = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = transfer_events.next().await {
-                let delivered = this.update_in(cx, |workspace, window, cx| {
-                    workspace.on_transfer_event(event, window, cx);
-                });
-                if delivered.is_err() {
-                    break;
-                }
-            }
-        });
+        let transfer_listener =
+            Self::follow_transfers(sender.clone(), options.ephemeral, window, cx);
+        let edit_listener = Self::follow_edits(sender.clone(), options.ephemeral, window, cx);
         let vault = Self::open_vault(options.ephemeral, cx);
         Transfers::start_connecting(
             crate::reconnect::Connector::new(
@@ -404,6 +451,7 @@ impl Workspace {
             transfer_panel,
             transfers_open: false,
             seen_transfers: HashSet::new(),
+            seen_edits: HashSet::new(),
             inspector: cx.new(|_| Inspector::new()),
             inspector_open: false,
             preview: cx.new(|_| Preview::new()),
@@ -412,12 +460,14 @@ impl Workspace {
             tasks: Vec::new(),
             shown_settings_issue: 0,
             closing: false,
+            checking_edits: false,
             palette: None,
             _subscriptions: vec![appearance, settings_issues, filter_events, open_places],
         };
         workspace.tasks = vec![
             prompt_listener,
             transfer_listener,
+            edit_listener,
             workspace.load_ssh_hosts(cx),
             Self::load_library(options.ephemeral, cx),
         ];
@@ -846,6 +896,55 @@ impl Workspace {
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Starts the transfer queue and follows its events.
+    fn follow_transfers(
+        prompts: futures::channel::mpsc::UnboundedSender<TaggedPrompt>,
+        ephemeral: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let mut transfer_events = Transfers::install(prompts, ephemeral, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = transfer_events.next().await {
+                let delivered = this.update_in(cx, |workspace, window, cx| {
+                    workspace.on_transfer_event(event, window, cx);
+                });
+                if delivered.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Starts the editing sessions and follows their changes.
+    fn follow_edits(
+        prompts: futures::channel::mpsc::UnboundedSender<TaggedPrompt>,
+        ephemeral: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let mut edit_events = Edits::install(prompts, ephemeral, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(id) = edit_events.recv().await {
+                let delivered = this.update_in(cx, |workspace, _, cx| {
+                    workspace.on_edit_event(id, cx);
+                });
+                if delivered.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn on_edit_event(&mut self, id: EditId, cx: &mut Context<Self>) {
+        // A new session shows the panel, where it can be followed and ended.
+        if self.seen_edits.insert(id) {
+            self.transfers_open = true;
+        }
+        self.transfer_panel.update(cx, TransferPanel::refresh);
+        cx.notify();
     }
 
     fn on_transfer_event(

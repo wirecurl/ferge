@@ -109,6 +109,7 @@ pub(crate) fn commands() -> Vec<Command> {
             list,
             IconName::FilePlus,
         ),
+        ("Edit", Box::new(actions::EditFile), list, IconName::FilePen),
         ("Rename", Box::new(actions::Rename), list, IconName::Pencil),
         (
             "Duplicate",

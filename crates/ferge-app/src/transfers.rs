@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ferge_core::edit::{EditSnapshot, EditState};
 use ferge_core::transfer::direct;
 use ferge_core::transfer::route::{QueueOptions, Route};
 use ferge_core::transfer::{
@@ -27,7 +28,9 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component_assets::IconName as AssetIcon;
 
+use crate::editing::Edits;
 use crate::format;
 use crate::prompts::{Prompter, TaggedPrompt};
 use crate::reconnect::{Connector, worth_retrying};
@@ -442,6 +445,8 @@ struct Rate {
 /// The list of transfers at the bottom of the window.
 pub(crate) struct TransferPanel {
     snapshots: Vec<TransferSnapshot>,
+    /// Files being edited, shown above the transfers.
+    edits: Vec<EditSnapshot>,
     rates: HashMap<TransferId, Rate>,
     ticker: Option<Task<()>>,
 }
@@ -450,6 +455,7 @@ impl TransferPanel {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let mut panel = Self {
             snapshots: Vec::new(),
+            edits: Vec::new(),
             rates: HashMap::new(),
             ticker: None,
         };
@@ -486,6 +492,7 @@ impl TransferPanel {
     /// Re-reads the queue; keeps refreshing while something is running.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.snapshots = Transfers::queue(cx).snapshot();
+        self.edits = Edits::snapshot(cx);
         self.update_rates();
         if self.active_count() > 0 && self.ticker.is_none() {
             self.ticker = Some(cx.spawn(async move |this, cx| {
@@ -810,6 +817,112 @@ impl TransferPanel {
     }
 }
 
+impl TransferPanel {
+    /// A file being edited: where it is, how its last save went, and what
+    /// can be done about it.
+    fn render_edit(edit: &EditSnapshot, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.theme();
+        let (muted, danger, success) = (theme.muted_foreground, theme.danger, theme.success);
+        let id = edit.id;
+        let number = id.get();
+        let control = |name: &'static str, icon: IconName, tooltip: &'static str| {
+            IconButton::new(ElementId::NamedInteger(name.into(), number), icon)
+                .size(ControlSize::Compact)
+                .tooltip(tooltip)
+        };
+        let (status, status_color): (SharedString, _) = match &edit.state {
+            EditState::Watching => ("Saves go to the server".into(), muted),
+            EditState::Uploading => ("Uploading…".into(), muted),
+            EditState::Uploaded(at) => (
+                format!("Uploaded at {}", format::clock(*at)).into(),
+                success,
+            ),
+            EditState::Kept => ("Not uploaded: changed on the server".into(), danger),
+            EditState::Failed(_) => ("Not uploaded".into(), danger),
+            EditState::Ending => ("Uploading the last changes…".into(), muted),
+        };
+        let error = match &edit.state {
+            EditState::Failed(message) => Some(
+                div()
+                    .text_small()
+                    .text_color(danger)
+                    .truncate()
+                    .child(SharedString::from(message.clone())),
+            ),
+            _ => None,
+        };
+        let retry = matches!(edit.state, EditState::Failed(_) | EditState::Kept);
+        let reopen = edit.clone();
+        v_flex()
+            .id(ElementId::NamedInteger("edit".into(), number))
+            .px_3()
+            .py_2()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(AssetIcon::FilePen).size_4().text_color(muted))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_body()
+                            .child(SharedString::from(format::shown(&edit.name))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_small()
+                            .text_color(muted)
+                            .child(SharedString::from(format::shown(&format!(
+                                "{}:{}",
+                                edit.label, edit.path
+                            )))),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_small()
+                            .text_color(status_color)
+                            .child(status),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(retry, |this| {
+                                this.child(
+                                    control("edit-retry", IconName::RefreshCw, "Upload again")
+                                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                            Edits::retry(id, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                control(
+                                    "edit-reopen",
+                                    IconName::ExternalLink,
+                                    "Open in the editor again",
+                                )
+                                .on_click(cx.listener(
+                                    move |_, _: &ClickEvent, _, cx| {
+                                        Edits::reopen(&reopen, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                control("edit-end", IconName::Close, "Stop editing").on_click(
+                                    cx.listener(move |_, _: &ClickEvent, _, cx| Edits::end(id, cx)),
+                                ),
+                            ),
+                    ),
+            )
+            .children(error)
+    }
+}
+
 impl Render for TransferPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -828,7 +941,13 @@ impl Render for TransferPanel {
             .enumerate()
             .map(|(index, snapshot)| style::divided(self.render_row(snapshot, cx), index, cx))
             .collect();
-        let empty = rows.is_empty().then(|| {
+        let edits: Vec<_> = self
+            .edits
+            .iter()
+            .enumerate()
+            .map(|(index, edit)| style::divided(Self::render_edit(edit, cx), index, cx))
+            .collect();
+        let empty = (rows.is_empty() && edits.is_empty()).then(|| {
             div().px_1().text_small().text_color(muted).child(
                 "Nothing transferred yet. Copy with Ctrl+C and Ctrl+V, with F5 between two \
                  panes, or drop files onto a folder.",
@@ -875,6 +994,20 @@ impl Render for TransferPanel {
                     .pb_3()
                     .overflow_y_scroll()
                     .children(empty)
+                    .when(!edits.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .pb_1()
+                                .text_small()
+                                .text_color(muted)
+                                .child("Editing: every save goes to the server"),
+                        )
+                        .child(style::group(cx).children(edits))
+                        .when(!rows.is_empty(), |this| {
+                            this.child(div().h(style::em(0.75)))
+                        })
+                    })
                     .when(!rows.is_empty(), |this| {
                         this.child(style::group(cx).children(rows))
                     }),

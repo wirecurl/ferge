@@ -83,6 +83,18 @@ pub(crate) fn date(time: Option<SystemTime>) -> String {
     local.strftime("%Y-%m-%d %H:%M").to_string()
 }
 
+/// The time of day as `HH:MM` in the local time zone.
+pub(crate) fn clock(time: SystemTime) -> String {
+    let Ok(timestamp) = Timestamp::try_from(time) else {
+        return String::new();
+    };
+    let local = match TIME_ZONE.get() {
+        Some(tz) => tz.to_datetime(timestamp),
+        None => TimeZone::UTC.to_datetime(timestamp),
+    };
+    local.strftime("%H:%M").to_string()
+}
+
 /// Permission bits as `rwxr-x---`, including setuid, setgid and sticky.
 pub(crate) fn permissions(mode: u32) -> String {
     let bit = |mask: u32, letter: char| if mode & mask != 0 { letter } else { '-' };

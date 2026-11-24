@@ -31,6 +31,7 @@ gpui_component_assets::icon_assets!(
         Unplug,
         FolderPlus,
         FilePlus,
+        FilePen,
         Pencil,
         Trash,
         ClipboardPaste,

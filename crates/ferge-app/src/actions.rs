@@ -94,6 +94,9 @@ actions!(
         ToggleHiddenFiles,
         /// Shows the selected file over the panes, or hides it again.
         Preview,
+        /// Opens the selected files in an editor; files of servers go back
+        /// to the server on every save.
+        EditFile,
     ]
 );
 
@@ -165,6 +168,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-c", CopyAddress, context),
         KeyBinding::new("cmd-shift-r", CopyToOtherPane, context),
         KeyBinding::new("cmd-shift-.", ToggleHiddenFiles, context),
+        KeyBinding::new("cmd-shift-e", EditFile, context),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -186,6 +190,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-c", CopyAddress, context),
         KeyBinding::new("ctrl-shift-r", CopyToOtherPane, context),
         KeyBinding::new("ctrl-h", ToggleHiddenFiles, context),
+        KeyBinding::new("ctrl-shift-e", EditFile, context),
         KeyBinding::new("ctrl-space", ToggleMark, context),
     ]);
 }

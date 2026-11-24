@@ -11,7 +11,7 @@ use futures::StreamExt as _;
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
-use super::{ByteStream, FileWriter, ListStream, Remote, reader_stream};
+use super::{ByteStream, FileWriter, ListStream, Owner, Remote, reader_stream};
 use crate::entry::{Entry, EntryKind, Metadata};
 use crate::error::{Error, Result};
 use crate::path::{EntryName, RemotePath};
@@ -345,6 +345,39 @@ impl Remote for LocalRemote {
             let _ = (path, mode);
             Err(Error::Unsupported("chmod on this platform"))
         }
+    }
+
+    async fn owner(&self, path: &RemotePath) -> Result<Option<Owner>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = tokio::fs::metadata(to_local(path))
+            .await
+            .map_err(|error| Error::from_io(path, error))?;
+        Ok(Some(Owner {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+        }))
+    }
+
+    async fn chown(&self, path: &RemotePath, owner: Owner) -> Result<()> {
+        let local = to_local(path);
+        tokio::task::spawn_blocking(move || {
+            std::os::unix::fs::lchown(local, Some(owner.uid), Some(owner.gid))
+        })
+        .await
+        .map_err(|error| Error::from_io(path, std::io::Error::other(error)))?
+        .map_err(|error| Error::from_io(path, error))
+    }
+
+    async fn open_overwriting_writer(&self, path: &RemotePath) -> Result<Box<dyn FileWriter>> {
+        let file = open_existing_file(path, &to_local(path)).await?;
+        file.set_len(0)
+            .await
+            .map_err(|error| Error::from_io(path, error))?;
+        Ok(Box::new(LocalWriter {
+            path: path.clone(),
+            file,
+            length: 0,
+        }))
     }
 }
 

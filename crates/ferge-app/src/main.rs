@@ -5,6 +5,7 @@ mod appearance;
 mod assets;
 mod bench;
 mod browser;
+mod editing;
 mod editor;
 mod file_type;
 mod format;

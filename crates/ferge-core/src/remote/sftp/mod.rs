@@ -43,7 +43,7 @@ pub use self::config::{KnownHostsSource, SftpOptions, SshConfigSource, configure
 use self::handler::{AcceptedHostKey, ClientHandler, HostKeyFailure};
 use self::io::ChunkSizes;
 use self::known_hosts::{KnownHosts, host_key_name};
-use super::{ByteStream, FileWriter, ListStream, Remote};
+use super::{ByteStream, FileWriter, ListStream, Owner, Remote};
 use crate::entry::{Entry, Metadata};
 use crate::error::{ElevationError, Error, Result};
 use crate::interaction::{Account, Interaction};
@@ -858,6 +858,48 @@ impl Remote for SftpRemote {
             .await
             .map(drop)
             .map_err(|error| sftp_error(path, error))
+    }
+
+    async fn owner(&self, path: &RemotePath) -> Result<Option<Owner>> {
+        let attrs = self
+            .inner
+            .meta
+            .stat(path.as_str())
+            .await
+            .map_err(|error| sftp_error(path, error))?
+            .attrs;
+        Ok(attrs
+            .uid
+            .zip(attrs.gid)
+            .map(|(uid, gid)| Owner { uid, gid }))
+    }
+
+    async fn chown(&self, path: &RemotePath, owner: Owner) -> Result<()> {
+        // SFTP sets owner and group together.
+        let attrs = FileAttributes {
+            uid: Some(owner.uid),
+            gid: Some(owner.gid),
+            ..FileAttributes::empty()
+        };
+        self.inner
+            .meta
+            .setstat(path.as_str(), attrs)
+            .await
+            .map(drop)
+            .map_err(|error| sftp_error(path, error))
+    }
+
+    async fn open_overwriting_writer(&self, path: &RemotePath) -> Result<Box<dyn FileWriter>> {
+        // SFTP cannot open without following symlinks; checking first
+        // leaves only a short race to whoever can write the folder.
+        if self.lstat(path).await?.kind != crate::EntryKind::File {
+            return Err(Error::Remote {
+                path: path.clone(),
+                message: "not a regular file".into(),
+            });
+        }
+        let channel = self.data().await?;
+        io::open_overwriting_writer(Arc::clone(&channel.session), path, channel.chunks.write).await
     }
 }
 

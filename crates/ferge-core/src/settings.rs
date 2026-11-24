@@ -46,6 +46,13 @@ const TEMPLATE: &str = r#"# ferge settings. Changes take effect as soon as the f
 # [sync]
 # ignore      the patterns syncing leaves alone, one per line, as in .gitignore;
 #             the sync dialog keeps the last ones used here
+#
+# [edit]
+# editor           the program that edits files of servers, such as "zed" or
+#                  "code --wait" (the file is added); default: the desktop's
+#                  editor for text
+# check-conflicts  ask before a save replaces a file someone else changed on
+#                  the server since it was opened; default: true
 
 [appearance]
 "#;
@@ -141,11 +148,32 @@ pub struct SyncSettings {
     pub ignore: Option<String>,
 }
 
+/// How files of servers are edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditSettings {
+    /// The editor's command line, the file added at the end; `None` for the
+    /// desktop's editor for text.
+    pub editor: Option<String>,
+    /// Ask before a save replaces a file that changed on the server since
+    /// it was opened.
+    pub check_conflicts: bool,
+}
+
+impl Default for EditSettings {
+    fn default() -> Self {
+        Self {
+            editor: None,
+            check_conflicts: true,
+        }
+    }
+}
+
 /// Everything the settings file holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub appearance: Appearance,
     pub sync: SyncSettings,
+    pub edit: EditSettings,
 }
 
 /// A value in the file that was ignored, with the reason.
@@ -178,12 +206,17 @@ pub enum Change {
     FontSize(Option<f32>),
     MonoFont(Option<String>),
     SyncIgnore(Option<String>),
+    Editor(Option<String>),
+    CheckConflicts(bool),
 }
 
-/// Keys of the `[appearance]` and `[sync]` tables.
+/// Keys of the `[appearance]`, `[sync]` and `[edit]` tables.
 mod key {
     pub(super) const APPEARANCE: &str = "appearance";
     pub(super) const SYNC: &str = "sync";
+    pub(super) const EDIT: &str = "edit";
+    pub(super) const EDITOR: &str = "editor";
+    pub(super) const CHECK_CONFLICTS: &str = "check-conflicts";
     pub(super) const IGNORE: &str = "ignore";
     pub(super) const THEME: &str = "theme";
     pub(super) const FONT: &str = "font";
@@ -416,6 +449,7 @@ fn read_settings(document: &DocumentMut) -> Loaded {
     let mut problems = Vec::new();
     let mut settings = Settings {
         sync: read_sync(document, &mut problems),
+        edit: read_edit(document, &mut problems),
         ..Settings::default()
     };
     let Some(appearance) = document.get(key::APPEARANCE) else {
@@ -501,6 +535,42 @@ fn read_sync(document: &DocumentMut, problems: &mut Vec<Problem>) -> SyncSetting
     sync
 }
 
+/// The `[edit]` table.
+fn read_edit(document: &DocumentMut, problems: &mut Vec<Problem>) -> EditSettings {
+    let mut edit = EditSettings::default();
+    let Some(table) = document.get(key::EDIT) else {
+        return edit;
+    };
+    let Some(table) = table.as_table_like() else {
+        problems.push(Problem {
+            key: key::EDIT.to_owned(),
+            message: "must be a table".to_owned(),
+        });
+        return edit;
+    };
+    for (name, item) in table.iter() {
+        let mut problem = |message: &str| {
+            problems.push(Problem {
+                key: format!("{}.{name}", key::EDIT),
+                message: message.to_owned(),
+            });
+        };
+        match name {
+            key::EDITOR => match item.as_str().map(str::trim) {
+                Some("") => {}
+                Some(command) => edit.editor = Some(command.to_owned()),
+                None => problem("must be a command, such as \"zed\""),
+            },
+            key::CHECK_CONFLICTS => match item.as_bool() {
+                Some(check) => edit.check_conflicts = check,
+                None => problem("must be true or false"),
+            },
+            _ => problem("is not a setting"),
+        }
+    }
+    edit
+}
+
 /// An integer or float as `f32`.
 fn number(item: &Item) -> Option<f32> {
     #[expect(
@@ -517,6 +587,7 @@ fn number(item: &Item) -> Option<f32> {
 fn write_change(document: &mut DocumentMut, change: &Change) {
     let table_name = match change {
         Change::SyncIgnore(_) => key::SYNC,
+        Change::Editor(_) | Change::CheckConflicts(_) => key::EDIT,
         _ => key::APPEARANCE,
     };
     let root = document.as_table_mut();
@@ -528,6 +599,17 @@ fn write_change(document: &mut DocumentMut, change: &Change) {
     };
     let (name, new_value) = match change {
         Change::SyncIgnore(patterns) => (key::IGNORE, patterns.as_deref().map(value)),
+        Change::Editor(command) => (
+            key::EDITOR,
+            command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+                .map(value),
+        ),
+        // The default is left out.
+        Change::CheckConflicts(true) => (key::CHECK_CONFLICTS, None),
+        Change::CheckConflicts(false) => (key::CHECK_CONFLICTS, Some(value(false))),
         Change::Theme(ThemePreference::System) => (key::THEME, None),
         Change::Theme(theme) => (key::THEME, Some(value(theme.as_str()))),
         Change::Font(family) => (key::FONT, family.as_deref().map(value)),
@@ -623,6 +705,39 @@ mod tests {
         let cleared = file.apply(&Change::SyncIgnore(None)).unwrap();
         assert_eq!(cleared.settings.sync.ignore, None);
         assert_eq!(parse("[sync]\nignore = 3\n").problems.len(), 1);
+    }
+
+    #[test]
+    fn keeps_how_files_are_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file(&dir);
+        file.create_if_missing().unwrap();
+        file.apply(&Change::Editor(Some(" code --wait ".into())))
+            .unwrap();
+        let loaded = file.apply(&Change::CheckConflicts(false)).unwrap();
+        assert_eq!(loaded.problems, []);
+        assert_eq!(
+            loaded.settings.edit,
+            EditSettings {
+                editor: Some("code --wait".into()),
+                check_conflicts: false,
+            }
+        );
+        assert_eq!(file.load().unwrap().settings.edit, loaded.settings.edit);
+        file.apply(&Change::Editor(Some("  ".into()))).unwrap();
+        let cleared = file.apply(&Change::CheckConflicts(true)).unwrap();
+        assert_eq!(cleared.settings.edit, EditSettings::default());
+        assert!(
+            !std::fs::read_to_string(file.path())
+                .unwrap()
+                .contains("check-conflicts =")
+        );
+        assert_eq!(
+            parse("[edit]\ncheck-conflicts = \"no\"\neditor = 1\nother = 2\n")
+                .problems
+                .len(),
+            3
+        );
     }
 
     #[test]

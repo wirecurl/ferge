@@ -5,6 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+#[path = "common/edit_round.rs"]
+mod edit_round;
 #[path = "common/sync_round.rs"]
 mod sync_round;
 
@@ -832,6 +834,164 @@ async fn working_as_root_fails_clearly() {
         .await
         .expect_err("cancelled");
     assert!(error.is_cancelled(), "{error:?}");
+}
+
+/// Never replaces a file someone else changed.
+#[derive(Debug)]
+struct KeepTheirs;
+
+#[async_trait]
+impl ferge_core::edit::EditQuestions for KeepTheirs {
+    async fn replace_changed(&self, _conflict: ferge_core::edit::EditConflict) -> bool {
+        false
+    }
+}
+
+/// Saves `text` into the copy of the newest session and waits until it is
+/// on the server.
+async fn save_and_upload(editing: &ferge_core::edit::Editing, copy: &Path, text: &str) {
+    let id = editing.snapshot().last().unwrap().id;
+    let temporary = copy.with_extension("tmp-save");
+    std::fs::write(&temporary, text).unwrap();
+    std::fs::rename(&temporary, copy).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let state = editing
+            .snapshot()
+            .into_iter()
+            .find(|snapshot| snapshot.id == id)
+            .unwrap()
+            .state;
+        match state {
+            ferge_core::edit::EditState::Uploaded(_) => return,
+            ferge_core::edit::EditState::Failed(message) => panic!("{message}"),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the test server (./testserver/up.sh)"]
+async fn edits_keep_the_owner_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let login = connect(
+        user_options(&dir.path().join("known_hosts"), "ferge-nopasswd"),
+        Arc::new(Scripted::accepting()),
+    )
+    .await
+    .expect("connect");
+    let root: Arc<dyn Remote> = Arc::new(
+        login
+            .elevate(Arc::new(Scripted::accepting()) as Arc<dyn Interaction>)
+            .await
+            .expect("elevate"),
+    );
+    let login: Arc<dyn Remote> = Arc::new(login);
+    let unique = format!(
+        "owner-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let scratch = login.home_dir().await.unwrap().join(&name(&unique));
+    login.mkdir(&scratch).await.expect("mkdir");
+    let user = login.owner(&scratch).await.unwrap().expect("owner");
+    assert_ne!(user.uid, 0);
+    let put = |remote: Arc<dyn Remote>, file: RemotePath, text: &'static [u8]| async move {
+        let data = futures::stream::iter([Ok(Bytes::from_static(text))]).boxed();
+        remote.write(&file, data).await.unwrap();
+    };
+    let copies = tempfile::tempdir().unwrap();
+    let (editing, _events) =
+        ferge_core::edit::Editing::new(copies.path().join("edit"), Arc::new(KeepTheirs));
+
+    // The user's file, edited as root, stays the user's.
+    let mine = scratch.join(&name("mine.conf"));
+    put(Arc::clone(&login), mine.clone(), b"mine\n").await;
+    let copy = editing.open(Arc::clone(&root), mine.clone()).await.unwrap();
+    save_and_upload(&editing, &copy, "edited as root\n").await;
+    assert_eq!(root.owner(&mine).await.unwrap(), Some(user));
+    assert_eq!(
+        read_all_dyn(root.as_ref(), &mine).await,
+        b"edited as root\n"
+    );
+
+    // Root's file, which the user may write, edited by the user, stays
+    // root's: written in place, since only root can give a file away.
+    let roots = scratch.join(&name("root.conf"));
+    put(Arc::clone(&root), roots.clone(), b"root\n").await;
+    root.chmod(&roots, 0o666).await.unwrap();
+    let copy = editing
+        .open(Arc::clone(&login), roots.clone())
+        .await
+        .unwrap();
+    save_and_upload(&editing, &copy, "edited by the user\n").await;
+    let owner = login.owner(&roots).await.unwrap().expect("owner");
+    assert_eq!(owner.uid, 0);
+    assert_eq!(
+        read_all_dyn(login.as_ref(), &roots).await,
+        b"edited by the user\n"
+    );
+    let names: Vec<String> = login
+        .list(&scratch)
+        .try_concat()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name.as_str().to_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name.ends_with(".ferge-part")),
+        "{names:?}"
+    );
+
+    editing.end_using(&root);
+    editing.end_using(&login);
+    ferge_core::ops::delete(root.as_ref(), &[(scratch, EntryKind::Directory)], &|_| {})
+        .await
+        .expect("clean up");
+}
+
+async fn read_all_dyn(remote: &dyn Remote, file: &RemotePath) -> Vec<u8> {
+    let chunks: Vec<Bytes> = remote
+        .read(file)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    chunks.concat()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the test server (./testserver/up.sh)"]
+async fn edit_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = connect(
+        key_options(&dir.path().join("known_hosts")),
+        Arc::new(Scripted::accepting()),
+    )
+    .await
+    .expect("connect");
+    let unique = format!(
+        "edit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let scratch = remote.home_dir().await.unwrap().join(&name(&unique));
+    remote.mkdir(&scratch).await.expect("mkdir");
+    let shared: Arc<dyn Remote> = Arc::new(remote.clone());
+    edit_round::round_trip(Arc::clone(&shared), &scratch).await;
+    ferge_core::ops::delete(shared.as_ref(), &[(scratch, EntryKind::Directory)], &|_| {})
+        .await
+        .expect("clean up");
 }
 
 #[tokio::test(flavor = "multi_thread")]

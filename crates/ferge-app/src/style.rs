@@ -283,6 +283,8 @@ pub(crate) struct IconButton {
     selected: bool,
     disabled: bool,
     tooltip: Option<SharedString>,
+    /// The action whose shortcut the tooltip shows, and its key context.
+    shortcut: Option<(Rc<dyn gpui::Action>, &'static str)>,
     on_click: Option<ClickHandler>,
 }
 
@@ -296,6 +298,7 @@ impl IconButton {
             selected: false,
             disabled: false,
             tooltip: None,
+            shortcut: None,
             on_click: None,
         }
     }
@@ -318,6 +321,12 @@ impl IconButton {
 
     pub(crate) fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    /// Shows the shortcut of `action`, bound in `context`, in the tooltip.
+    pub(crate) fn shortcut(mut self, action: impl gpui::Action, context: &'static str) -> Self {
+        self.shortcut = Some((Rc::new(action), context));
         self
     }
 
@@ -384,7 +393,14 @@ impl RenderOnce for IconButton {
                 this.cursor_pointer().hover(|style| style.bg(hover))
             })
             .when_some(self.tooltip, |this, tooltip| {
-                this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                let shortcut = self.shortcut;
+                this.tooltip(move |window, cx| {
+                    let mut tip = Tooltip::new(tooltip.clone());
+                    if let Some((action, context)) = &shortcut {
+                        tip = tip.action(action.as_ref(), Some(context));
+                    }
+                    tip.build(window, cx)
+                })
             })
             .when_some(self.on_click.filter(|_| !disabled), |this, handler| {
                 this.cursor_pointer()

@@ -67,6 +67,19 @@ impl Session {
                     this.toggle_root(window, cx);
                 }))
         });
+        // Leaving a server is always in sight, not only in the pane's menu.
+        let disconnect = self
+            .browser()
+            .is_some_and(|browser| !browser.read(cx).remote().is_local())
+            .then(|| {
+                IconButton::new("disconnect", ShieldIcon::Unplug)
+                    .size(ControlSize::Compact)
+                    .tooltip("Disconnect")
+                    .shortcut(actions::Disconnect, actions::PANE)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.disconnect(window, cx);
+                    }))
+            });
         header
             .when(self.works_as_root() && !self.opens_root(), |this| {
                 this.bg(cx.theme().root_fill())
@@ -74,6 +87,7 @@ impl Session {
             .child(switch)
             .child(middle)
             .children(root)
+            .children(disconnect)
             .child(self.render_pane_menu(cx))
     }
 

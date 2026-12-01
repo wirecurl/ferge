@@ -102,6 +102,10 @@ fn from_settings(command: &str, file: &Path, path: Option<&OsStr>) -> Result<Lau
 }
 
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as elsewhere, where there may be no editor"
+)]
 fn desktop_editor(file: &Path) -> Result<Launch, EditorError> {
     Ok(Launch {
         command: vec!["/usr/bin/open".into(), "-t".into(), file.into()],

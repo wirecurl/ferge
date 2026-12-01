@@ -9,7 +9,9 @@
 //! they do in a shell. Passwords are not passed on: `ssh` asks for them itself.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::path::RemotePath;
 use crate::programs::{self, StartError, find_program};
@@ -224,6 +226,7 @@ fn prepare(target: &TerminalTarget) -> Result<Launch, TerminalError> {
 
 /// A terminal program found on this computer, with arguments it always gets
 /// (from `$TERMINAL`).
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, PartialEq, Eq)]
 struct Terminal {
     program: PathBuf,
@@ -232,6 +235,7 @@ struct Terminal {
 
 /// Terminals tried when neither `$TERMINAL` nor `xdg-terminal-exec` is
 /// there, in this order after the desktop's own.
+#[cfg(any(not(target_os = "macos"), test))]
 const KNOWN_TERMINALS: &[&str] = &[
     "ghostty",
     "kitty",
@@ -247,6 +251,7 @@ const KNOWN_TERMINALS: &[&str] = &[
 /// The terminal to use: `$TERMINAL` (a program, possibly with arguments),
 /// then `xdg-terminal-exec`, then the desktop's terminal, then the first
 /// known one installed.
+#[cfg(any(not(target_os = "macos"), test))]
 fn find_terminal(
     terminal: Option<&str>,
     desktop: Option<&str>,
@@ -281,6 +286,7 @@ fn find_terminal(
 }
 
 /// How a terminal takes a working directory and a command.
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Style {
     /// `xdg-terminal-exec command…`; the directory is inherited.
@@ -305,6 +311,7 @@ enum Style {
     Generic,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl Style {
     fn of(program: &Path) -> Self {
         match program
@@ -328,6 +335,7 @@ impl Style {
 
 /// The arguments that make a terminal of `style` start in `dir` (where it
 /// takes one) and run `command` (or the user's shell).
+#[cfg(any(not(target_os = "macos"), test))]
 fn arguments(style: Style, dir: Option<&Path>, command: Option<&[OsString]>) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let joined = |flag: &str, dir: &Path| {

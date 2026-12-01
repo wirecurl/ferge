@@ -2,9 +2,9 @@
 
 pkgname=ferge-bin
 _pkgname=ferge
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc='Fast, keyboard-first file transfer client (SFTP), prebuilt'
+pkgdesc='Fast, keyboard-first file transfer client (SFTP, FTP, S3, WebDAV), prebuilt'
 arch=('x86_64' 'aarch64')
 url='https://github.com/wirecurl/ferge'
 license=('GPL-3.0-or-later')
@@ -15,8 +15,8 @@ conflicts=("$_pkgname")
 options=('!strip' '!debug')
 source_x86_64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-x86_64-linux.tar.gz")
 source_aarch64=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-aarch64-linux.tar.gz")
-sha256sums_x86_64=('d873b29cb3c278a5cfdfdaa58d989ff273ac63a7ad5c4f97e72f3598b36f9a63')
-sha256sums_aarch64=('3e5cc9c6da5e9ddefa8b1edd5ef9972b12a526e93a333cf2c9e687a46b848f08')
+sha256sums_x86_64=('9a685f9bab04bee4d9a63fd5d339611ba5c8ea27517a943b81ae2d1daf3df033')
+sha256sums_aarch64=('b56241387f5b56dd702c11904eb0d23d7edd17a27f6c947730cbf5e47919a0a4')
 
 package() {
   cd "$_pkgname-$pkgver-$CARCH-linux"

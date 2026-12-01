@@ -1,6 +1,6 @@
 pkgbase = ferge-bin
-	pkgdesc = Fast, keyboard-first file transfer client (SFTP), prebuilt
-	pkgver = 0.1.0
+	pkgdesc = Fast, keyboard-first file transfer client (SFTP, FTP, S3, WebDAV), prebuilt
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/wirecurl/ferge
 	arch = x86_64
@@ -15,13 +15,13 @@ pkgbase = ferge-bin
 	depends = vulkan-driver
 	depends = vulkan-icd-loader
 	depends = wayland
-	provides = ferge=0.1.0
+	provides = ferge=0.2.0
 	conflicts = ferge
 	options = !strip
 	options = !debug
-	source_x86_64 = https://github.com/wirecurl/ferge/releases/download/v0.1.0/ferge-0.1.0-x86_64-linux.tar.gz
-	sha256sums_x86_64 = d873b29cb3c278a5cfdfdaa58d989ff273ac63a7ad5c4f97e72f3598b36f9a63
-	source_aarch64 = https://github.com/wirecurl/ferge/releases/download/v0.1.0/ferge-0.1.0-aarch64-linux.tar.gz
-	sha256sums_aarch64 = 3e5cc9c6da5e9ddefa8b1edd5ef9972b12a526e93a333cf2c9e687a46b848f08
+	source_x86_64 = https://github.com/wirecurl/ferge/releases/download/v0.2.0/ferge-0.2.0-x86_64-linux.tar.gz
+	sha256sums_x86_64 = 9a685f9bab04bee4d9a63fd5d339611ba5c8ea27517a943b81ae2d1daf3df033
+	source_aarch64 = https://github.com/wirecurl/ferge/releases/download/v0.2.0/ferge-0.2.0-aarch64-linux.tar.gz
+	sha256sums_aarch64 = b56241387f5b56dd702c11904eb0d23d7edd17a27f6c947730cbf5e47919a0a4
 
 pkgname = ferge-bin

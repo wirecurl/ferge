@@ -1,9 +1,9 @@
 # Maintainer: wirecurl <andreas@wirecurl.com>
 
 pkgname=ferge
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc='Fast, keyboard-first file transfer client (SFTP)'
+pkgdesc='Fast, keyboard-first file transfer client (SFTP, FTP, S3, WebDAV)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/wirecurl/ferge'
 license=('GPL-3.0-or-later')
@@ -12,7 +12,7 @@ depends=('glibc' 'libgcc' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon'
 makedepends=('cargo')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('0e2ef9ae26f02d8507a9f729438913b190e661eb402e40eb9aab7b204ad552dc')
+sha256sums=('7ca0d2040be6b8aaecd16b8cc9ad29a2f620b4ab3976f07b505560ece3e7ee23')
 
 prepare() {
   cd "$pkgname-$pkgver"

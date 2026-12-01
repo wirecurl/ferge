@@ -311,7 +311,7 @@ enum Style {
     Generic,
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(not(target_os = "macos"))]
 impl Style {
     fn of(program: &Path) -> Self {
         match program

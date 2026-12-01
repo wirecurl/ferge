@@ -6,6 +6,8 @@ All notable changes to ferge are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 
 - FTP with TLS: `ftp://` with `AUTH TLS`, `ftps://` with implicit TLS. Listings stream with
@@ -55,6 +57,20 @@ All notable changes to ferge are listed here. The format follows
   access key, secret key, bucket and region for S3; an address typed with a scheme picks the
   protocol as it is typed, so that the fields fit, and an `https://` URL works for S3 and
   WebDAV.
+- Open in Terminal (toolbar, context menus, command palette, Ctrl/Cmd+Shift+T) opens the
+  system's terminal in the folder shown. On an SFTP server it runs the system's `ssh` with the
+  pane's host or alias, port, user, key and `ssh_config`, so jump hosts and the agent work as in
+  a shell. On Linux the terminal is `$TERMINAL`, `xdg-terminal-exec`, the desktop's or the first
+  common one installed; on macOS whatever opens `.command` files.
+- Edit (context menu, command palette, Ctrl/Cmd+Shift+E) opens a file in the editor for text,
+  or the one set under `[edit] editor`. A file of a server is copied into a private folder and
+  uploaded on every save, keeping its owner, group and permissions; if it was changed on the
+  server meanwhile, ferge asks first. The transfer panel lists the files being edited, and
+  closing the window first uploads what is still pending.
+- Open with… lets the user pick the program for a file in the system's chooser: the desktop
+  portal's on Linux, the dialog for choosing an application on macOS. Files of servers go back
+  on every save, as with Edit.
+- A pane on a server shows a button to disconnect in its header.
 
 ### Fixed
 
@@ -68,6 +84,15 @@ All notable changes to ferge are listed here. The format follows
   until now the folders of the transfer were there already while the question was open.
 - Small `.key` files, such as TLS keys on a server, are shown and previewed as keys instead of
   Keynote presentations.
+- Sending a file again before its first copy was done no longer starts two transfers writing
+  the same file; the second waits for the first and then asks about the conflict.
+- Hosts from `ssh_config` whose alias contains a slash, such as `team/web`, connect instead of
+  doing nothing when opened.
+
+### Security
+
+- curve25519-dalek, which russh uses for SSH keys and key exchange, is updated to 5.1.0 for
+  RUSTSEC-2026-0620.
 
 ## [0.1.0] - 2026-11-22
 
@@ -136,5 +161,6 @@ Hardening from a review of the code before the first release:
   followed through a symlink only in a private folder, and names with hidden characters are
   shown so that they cannot disguise themselves.
 
-[Unreleased]: https://github.com/wirecurl/ferge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/wirecurl/ferge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/wirecurl/ferge/releases/tag/v0.2.0
 [0.1.0]: https://github.com/wirecurl/ferge/releases/tag/v0.1.0

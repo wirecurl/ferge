@@ -142,10 +142,10 @@ Every release has packages on the [releases page](https://github.com/wirecurl/fe
 | System | How |
 |---|---|
 | **macOS** 11+, Apple silicon and Intel | `brew install --cask wirecurl/tap/ferge`, or the `.dmg` |
-| **Debian, Ubuntu** 22.04+ | `sudo apt install ./ferge_0.1.0_amd64.deb` |
-| **Fedora, openSUSE** | `sudo dnf install ./ferge-0.1.0-1.x86_64.rpm` (or `zypper install`) |
+| **Debian, Ubuntu** 22.04+ | `sudo apt install ./ferge_0.2.0_amd64.deb` |
+| **Fedora, openSUSE** | `sudo dnf install ./ferge-0.2.0-1.x86_64.rpm` (or `zypper install`) |
 | **Arch, CachyOS** | `makepkg -si` in [`packaging/aur/ferge`](packaging/aur/ferge) |
-| **Any other Linux** with glibc 2.35+ | `tar -xzf ferge-0.1.0-x86_64-linux.tar.gz -C ~/.local --strip-components=1` |
+| **Any other Linux** with glibc 2.35+ | `tar -xzf ferge-0.2.0-x86_64-linux.tar.gz -C ~/.local --strip-components=1` |
 
 Packages for aarch64 Linux are there as well. On Linux, ferge draws with Vulkan; Mesa provides a
 driver for most graphics cards.
@@ -269,11 +269,11 @@ that every portal backend provides), including the text scaling factor.
 
 ## Roadmap
 
-ferge 0.1.0 is the first release: browsing, previews, file operations and transfers over SFTP,
-with favorites, history, saved passwords and working as root. FTP, FTPS, S3-compatible
-storage (AWS, R2, B2, MinIO) and WebDAV are done on `main` and come with the next release.
-Folder sync with a preview before anything changes is done too. The full plan is in
-[PLAN.md](PLAN.md).
+ferge 0.1.0 brought browsing, previews, file operations and transfers over SFTP, with
+favorites, history, saved passwords and working as root. 0.2.0 adds FTP, FTPS, S3-compatible
+storage (AWS, R2, B2, MinIO) and WebDAV, folder sync with a preview before anything changes, a
+terminal at the folder shown and editing files of servers in a local editor. The full plan is
+in [PLAN.md](PLAN.md).
 
 ## Development
 

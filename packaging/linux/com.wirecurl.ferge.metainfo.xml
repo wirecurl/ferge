@@ -86,6 +86,13 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.2.0" date="2026-12-01">
+      <url type="details">https://github.com/wirecurl/ferge/releases/tag/v0.2.0</url>
+      <description>
+        <p>FTP with TLS, S3 and WebDAV, folder sync with a preview, a terminal at the folder
+        shown, and editing files of servers in a local editor.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-22">
       <url type="details">https://github.com/wirecurl/ferge/releases/tag/v0.1.0</url>
       <description>
